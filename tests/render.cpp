@@ -12,6 +12,8 @@
 using A_long = int;
 using A_u_long = unsigned;
 using PF_Err = int;
+using PF_Boolean = unsigned char;
+constexpr int PF_TimeDir_LESS_THAN_OR_EQUAL = 4097;
 using PF_FpLong = double;
 using PF_Handle = void**;
 constexpr int PF_Err_NONE = 0, PF_Err_OUT_OF_MEMORY = 4, PF_Err_BAD_CALLBACK_PARAM = 516;
@@ -38,7 +40,7 @@ struct PF_ParamDef {
 };
 struct PF_CompositeMode { int xfer, opacity, opacitySu; };
 struct PF_RenderRequest { PF_Rect rect; int preserve_rgb_of_zero_alpha, field; };
-struct PF_CheckoutResult { PF_Rect max_result_rect; int ref_width, ref_height; };
+struct PF_CheckoutResult { PF_Rect max_result_rect, result_rect; int ref_width, ref_height; };
 struct Request { PF_RenderRequest output_request; int bitdepth; void* pre_render_data; };
 struct Result { PF_Rect result_rect, max_result_rect; void (*delete_pre_render_data_func)(void*); void* pre_render_data; };
 struct Host;
@@ -65,6 +67,7 @@ void UnionLRect(PF_Rect* a, PF_Rect* b) {
 unsigned char buffer[64 * 64 * 16]{};
 struct Host {
     std::vector<int> keys{0};
+    std::map<int, double> copiesAt;
     double copies = 1, limit = 100, rate = 1, start = 0;
     bool second = false, frozen = false, flip = false, control = false, pingpong = false;
     int sequence = 10, offset = 0, timeScale = 30, failParam = -1, failDraw = 0;
@@ -79,7 +82,15 @@ struct Host {
     void* host_lock_handle(PF_Handle h) { return *h; }
     void host_unlock_handle(PF_Handle) {}
     void host_dispose_handle(PF_Handle h) { --handles; ::operator delete(*h); delete h; }
-    int PF_GetKeyframeCount(int, int, int* n) { *n = int(keys.size()); return 0; }
+    int PF_FindKeyframeTime(int, int, int now, unsigned scale, int direction,
+                            PF_Boolean* found, int* index, int* t, unsigned* s) {
+        assert(direction == PF_TimeDir_LESS_THAN_OR_EQUAL);
+        const auto end = std::upper_bound(keys.begin(), keys.end(), double(now) * timeScale / scale);
+        *found = end != keys.begin();
+        if (!*found) return 0;
+        *index = int(end - keys.begin()) - 1;
+        return PF_KeyIndexToTime(0, 0, *index, t, s);
+    }
     int PF_KeyIndexToTime(int, int, int i, int* t, unsigned* s) {
         ++timeCalls; *t = keys.at(i); *s = timeScale; return 0;
     }
@@ -91,7 +102,13 @@ struct Host {
     int checkin(PF_ParamDef* p) { ++checkins; *p = {}; return 0; }
     int checkout_layer(int, int layer, int id, PF_RenderRequest* req, int, int, int, PF_CheckoutResult* r) {
         assert(id > 0 && requests.emplace(id, req->rect).second);
-        if (layer == 0 || second) *r = {{0, 0, 64, 64}, 64, 64};
+        if (layer == 0 || second) {
+            r->max_result_rect = {0, 0, 64, 64};
+            const auto& rect = req->rect;
+            r->result_rect = {std::max(rect.left, 0), std::max(rect.top, 0),
+                              std::min(rect.right, 64), std::min(rect.bottom, 64)};
+            r->ref_width = r->ref_height = 64;
+        }
         return 0;
     }
     int checkout_layer_pixels(int, int id, PF_EffectWorld** w) {
@@ -124,7 +141,7 @@ int Host::checkout(int id, int t, PF_ParamDef* p) {
     ++reads;
     switch (id) {
     case ANCHOR_DISK: case ROTATE_DISK: break;
-    case COUNT_DISK: p->u.fs_d.value = copies; break;
+    case COUNT_DISK: p->u.fs_d.value = copiesAt.count(t) ? copiesAt.at(t) : copies; break;
     case MAX_COUNT_DISK: p->u.fs_d.value = limit; break;
     case SKELETON_MAX_DUR: p->u.fs_d.value = 3; break;
     case PLAYRATE_DISK: p->u.fs_d.value = rate; break;
@@ -165,6 +182,27 @@ void workload(int n, int copies, int now, int expectedReads, size_t sources) {
            n, copies, host.timeCalls, host.reads, p.sources.size(), p.draws.size());
     assert(host.timeCalls == n && host.reads == expectedReads);
     assert(p.sources.size() == sources && p.draws.size() == size_t(std::min(n * copies, 100)));
+}
+
+void tail() {
+    host = Host{};
+    host.sequence = 1;
+    host.keys.resize(10000);
+    for (int i = 0; i < 10000; ++i) host.keys[i] = i;
+    host.copies = 100;
+    in.current_time = 9999;
+    auto p = plan();
+    assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 100);
+    printf("10000 x 100 (default sequence): %d time, %d params, %zu draws\n",
+           host.timeCalls, host.reads, p.draws.size());
+    in.current_time = 400;
+    host.second = true; host.copiesAt = {{400, 0}, {399, 2}};
+    p = plan();
+    assert(p.draws.size() == 100 && p.sources.size() == 2);
+    assert(p.sources[0].time == 2 && p.sources[1].time == 1);
+    assert(p.sources[1].layer == SECOND_LAYER_DISK);
+    host.keys.clear();
+    assert(plan().draws.empty());
 }
 
 void playback() {
@@ -236,6 +274,30 @@ void smart() {
     result.delete_pre_render_data_func(result.pre_render_data); // No SmartRender.
 }
 
+void tiles() {
+    host = Host{};
+    host.keys = {10, 20, 30}; host.offset = 100;
+    in.current_time = 30;
+    Request request{{{96, 0, 120, 20}}, 8};
+    Result result{};
+    PF_PreRenderExtra pre{&request, &result, &host};
+    assert(!PreRender(&in, nullptr, &pre));
+    assert(result.max_result_rect.right == 264 && result.result_rect.left == 100);
+    const auto& p = *static_cast<LayerPack*>(result.pre_render_data);
+    assert(p.draws.size() == 1 && p.sources[p.draws[0].source].time == 10);
+    request.pre_render_data = result.pre_render_data;
+    host.output.origin_x = 100;
+    PF_SmartRenderExtra render{&request, &host};
+    assert(!SmartRender(&in, &render) && host.pixelCalls == 1 && host.live.empty());
+    result.delete_pre_render_data_func(result.pre_render_data);
+
+    host.requests.clear();
+    request.output_request.rect = {70, 0, 90, 30}; // Gap between clones.
+    assert(!PreRender(&in, nullptr, &pre));
+    assert(result.max_result_rect.right == 264 && !HasArea(result.result_rect));
+    result.delete_pre_render_data_func(result.pre_render_data);
+}
+
 void geometry() {
     const auto m = CloneMatrix({0.5, 2, 45, 1, 2}, 2, true, 0.5, 8, 7);
     assert(std::abs(m.mat[0][1] + 1) < 1e-10 && std::abs(m.mat[1][0] + 1) < 1e-10);
@@ -274,9 +336,11 @@ int main() {
     workload(10, 10, 30, 54, 10);
     workload(90, 1, 90, 374, 90);
     workload(10000, 100, 10000, 10017, 1);
+    tail();
     geometry();
     playback();
     smart();
+    tiles();
     legacy();
     puts("PASS: planner, SmartFX and legacy callback tests");
 }

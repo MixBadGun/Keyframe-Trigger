@@ -358,7 +358,7 @@ int GetXferMode(int strNum)
 struct Source {
 	A_long layer, time;
 	size_t lastDraw;
-	PF_Rect request, bounds;
+	PF_Rect request, bounds, result;
 };
 
 struct Draw {
@@ -462,44 +462,50 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 	if (sample.err || limit <= 0) return sample.err;
 
 	auto* keys = suites.ParamUtilsSuite3();
-	A_long count = 0;
-	PF_Err err = keys->PF_GetKeyframeCount(in->effect_ref, SKELETON_GAIN, &count);
-	if (err) return err;
+	// Ask the host for the latest trigger, including an exact hit at now. The
+	// trigger can have zero copies and still select the secondary layer for older keys.
+	A_long latest = -1, tick = 0;
+	A_u_long scale = 0;
+	PF_Boolean found = false;
+	PF_Err err = keys->PF_FindKeyframeTime(in->effect_ref, SKELETON_GAIN, now, in->time_scale,
+		PF_TimeDir_LESS_THAN_OR_EQUAL, &found, &latest, &tick, &scale);
+	if (err || !found) return err;
 
-	// Expired batches still advance flip parity and the sequence position.
+	// Record ranges backwards from the tail. Only flip and sequence position need
+	// the absolute index; otherwise no keys before the visible tail matter.
+	const bool needsHistory = flip || (!control && sequence != 1);
 	std::vector<Trigger> triggers;
 	std::int64_t total = 0;
-	A_long latest = -1;
-	for (A_long i = 0; i < count; ++i) {
-		A_long tick = 0;
-		A_u_long scale = 0;
-		err = keys->PF_KeyIndexToTime(in->effect_ref, SKELETON_GAIN, i, &tick, &scale);
-		if (err) return err;
+	for (A_long i = latest; i >= 0; --i) {
+		if (i != latest) {
+			err = keys->PF_KeyIndexToTime(in->effect_ref, SKELETON_GAIN, i, &tick, &scale);
+			if (err) return err;
+		}
 		if (!scale || !in->time_scale) return PF_Err_BAD_CALLBACK_PARAM;
-		const std::int64_t numerator = static_cast<std::int64_t>(tick) * in->time_scale;
-		if (numerator > static_cast<std::int64_t>(now) * scale) break;
-		latest = i;
-		const auto time = scale == in->time_scale ? tick : std::llround(static_cast<double>(numerator) / scale);
+		const auto time = scale == in->time_scale ? tick :
+			std::llround(static_cast<double>(tick) * in->time_scale / scale);
 		const auto age = now - time;
-		if (age > in->total_time || time < (std::numeric_limits<A_long>::min)()) continue;
+		if (age > in->total_time || time < (std::numeric_limits<A_long>::min)()) break;
+		const bool active = static_cast<double>(age) / in->time_scale <= duration;
+		if (!active && !needsHistory) break;
 		const A_long key = static_cast<A_long>(time);
 		const A_long copies = static_cast<A_long>(sample.slider(COUNT_DISK, key));
 		if (sample.err) return sample.err;
 		if (copies <= 0) continue;
-		if (static_cast<double>(age) / in->time_scale <= duration) {
-			triggers.push_back({i, key, total, total + copies});
+		if (active && total < limit) {
+			triggers.push_back({i, key, total, (std::min)(limit, total + copies)});
 		}
 		total += copies;
+		if (total >= limit && !needsHistory) break;
 	}
 
-	const auto firstVisible = total - limit;
 	Transform tr{};
 	bool haveTransform = false;
 	std::map<std::pair<A_long, A_long>, size_t> sources;
 	std::map<A_long, bool> secondAt;
 	A_long probeId = 2;
-	for (const Trigger& key : triggers) {
-		if (key.end <= firstVisible) continue;
+	for (auto it = triggers.rbegin(); it != triggers.rend(); ++it) {
+		const Trigger& key = *it;
 		const PF_FpLong start = std::trunc(sample.slider(START_TIME_DISK, key.time) * in->time_scale);
 		const PF_FpLong rate = sample.slider(PLAYRATE_DISK, key.time);
 		if (sample.err) return sample.err;
@@ -545,19 +551,18 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 		}
 
 		size_t source = plan.sources.size();
-		for (auto i = (std::max)(key.first, firstVisible); i < key.end; ++i) {
+		for (auto i = total - key.end; i < total - key.first; ++i) {
 			const PF_FpLong state = control ? value : SequenceState(i, sequence, reverse, skipEnds);
 			const auto matrix = CloneMatrix(tr, state, flip && (i % 2), rotateScale, anchorX, anchorY);
 			PF_Rect region{};
 			if (!SourceRegion(matrix, smart ? smart->input->output_request.rect : PF_Rect{}, region)) continue;
 			if (source == plan.sources.size()) {
 				auto entry = sources.emplace(std::make_pair(layer, time), source);
-				if (entry.second) plan.sources.push_back({layer, time, 0, {}, {}});
+				if (entry.second) plan.sources.push_back({layer, time, 0, {}, {}, {}});
 				source = entry.first->second;
 			}
 			auto& src = plan.sources[source];
 			UnionLRect(&region, &src.request);
-			src.lastDraw = plan.draws.size();
 			plan.draws.push_back({source, matrix});
 		}
 	}
@@ -702,16 +707,29 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 			&req, src.time, in_data->time_step, in_data->time_scale, &result);
 		if (err) return err;
 		src.bounds = result.max_result_rect;
+		src.result = result.result_rect;
 	}
 
 	// max_result_rect must stay invariant across different requests for this frame.
-	PF_Rect area{};
+	PF_Rect area{}, visible{};
+	size_t kept = 0;
 	for (const auto& draw : plan->draws) {
-		PF_Rect bounds = MapRect(plan->sources[draw.source].bounds, draw.matrix);
+		auto& src = plan->sources[draw.source];
+		PF_Rect bounds = MapRect(src.bounds, draw.matrix);
 		UnionLRect(&bounds, &area);
+		// A shared input request can be much larger than any one draw. Keep
+		// interpolation neighbors, but skip pixels outside this output tile.
+		const PF_Rect tile = ClipRect(bounds, extra->input->output_request.rect);
+		if (!HasArea(tile) || !HasArea(src.result)) continue;
+		PF_Rect hit = ClipRect(tile, MapRect(src.result, draw.matrix, 1));
+		if (!HasArea(hit)) continue;
+		UnionLRect(&hit, &visible);
+		src.lastDraw = kept;
+		plan->draws[kept++] = draw;
 	}
+	plan->draws.resize(kept);
 	extra->output->max_result_rect = area;
-	extra->output->result_rect = ClipRect(area, extra->input->output_request.rect);
+	extra->output->result_rect = visible;
 	extra->output->delete_pre_render_data_func = DeletePlan;
 	extra->output->pre_render_data = plan.release();
 	return PF_Err_NONE;
