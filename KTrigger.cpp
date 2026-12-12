@@ -363,6 +363,7 @@ struct Source {
 
 struct Draw {
 	size_t source;
+	A_long repeats;
 	PF_FloatMatrix matrix;
 };
 
@@ -478,6 +479,7 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 	std::int64_t total = 0;
 	for (A_long i = latest; i >= 0; --i) {
 		if (i != latest) {
+			if ((latest - i) % 256 == 0 && (err = PF_ABORT(in))) return err;
 			err = keys->PF_KeyIndexToTime(in->effect_ref, SKELETON_GAIN, i, &tick, &scale);
 			if (err) return err;
 		}
@@ -551,7 +553,11 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 		}
 
 		size_t source = plan.sources.size();
-		for (auto i = total - key.end; i < total - key.first; ++i) {
+		// A constant state and no flip make every transform in the batch
+		// identical. Store it once, but preserve every blend operation.
+		const A_long repeats = needsHistory ? 1 : static_cast<A_long>(key.end - key.first);
+		for (auto i = total - key.end; i < total - key.first; i += repeats) {
+			if ((i & 255) == 255 && (err = PF_ABORT(in))) return err;
 			const PF_FpLong state = control ? value : SequenceState(i, sequence, reverse, skipEnds);
 			const auto matrix = CloneMatrix(tr, state, flip && (i % 2), rotateScale, anchorX, anchorY);
 			PF_Rect region{};
@@ -563,7 +569,7 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 			}
 			auto& src = plan.sources[source];
 			UnionLRect(&region, &src.request);
-			plan.draws.push_back({source, matrix});
+			plan.draws.push_back({source, repeats, matrix});
 		}
 	}
 	return PF_Err_NONE;
@@ -653,8 +659,16 @@ static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
 	blend.xfer = GetXferMode(mode);
 	blend.opacity = 255;
 	blend.opacitySu = PF_MAX_CHAN16;
-	return in->utils->transform_world(in->effect_ref, in->quality, in->in_flags, in->field,
-		src, &blend, nullptr, &matrix, 1, true, &rect, dst);
+	for (A_long i = 0; i < draw.repeats; ++i) {
+		if (i && i % 8 == 0) {
+			const PF_Err cancel = PF_ABORT(in);
+			if (cancel) return cancel;
+		}
+		const PF_Err err = in->utils->transform_world(in->effect_ref, in->quality, in->in_flags, in->field,
+			src, &blend, nullptr, &matrix, 1, true, &rect, dst);
+		if (err) return err;
+	}
+	return PF_Err_NONE;
 }
 
 static PF_Err Render(PF_InData* in_data, PF_OutData*, PF_ParamDef*[], PF_LayerDef* output)
@@ -671,6 +685,7 @@ static PF_Err Render(PF_InData* in_data, PF_OutData*, PF_ParamDef*[], PF_LayerDe
 		err = PF_CHECKOUT_PARAM(in_data, src.layer, src.time, in_data->time_step, in_data->time_scale, &p);
 		if (err) break;
 		do {
+			if (i % 8 == 0 && (err = PF_ABORT(in_data))) break;
 			err = Composite(in_data, &p.u.ld, output, plan->draws[i++], plan->xfer, false);
 		} while (!err && i < plan->draws.size() && plan->draws[i].source == index);
 		const PF_Err release = PF_CHECKIN_PARAM(in_data, &p);
@@ -750,6 +765,7 @@ static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
 	PF_Err err = PF_Err_NONE;
 	const auto ref = in_data->effect_ref;
 	for (size_t i = 0; !err && i < plan->draws.size(); ++i) {
+		if (i % 8 == 0 && (err = PF_ABORT(in_data))) break;
 		const Draw& draw = plan->draws[i];
 		auto& p = pixels[draw.source];
 		if (!p.checkedOut) {

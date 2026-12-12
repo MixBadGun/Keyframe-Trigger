@@ -71,6 +71,7 @@ struct Host {
     double copies = 1, limit = 100, rate = 1, start = 0;
     bool second = false, frozen = false, flip = false, control = false, pingpong = false;
     int sequence = 10, offset = 0, timeScale = 30, failParam = -1, failDraw = 0;
+    int abortAfter = -1;
     int reads = 0, checkins = 0, timeCalls = 0, controls = 0, pixelCalls = 0, handles = 0;
     std::vector<int> transformTimes;
     std::vector<PF_FloatMatrix> draws;
@@ -132,6 +133,7 @@ struct AEGP_SuiteHandler {
 int GetXferMode(int i) { return i; }
 #define PF_CHECKOUT_PARAM(in,id,t,dt,scale,p) (in)->utils->checkout(id,t,p)
 #define PF_CHECKIN_PARAM(in,p) (in)->utils->checkin(p)
+#define PF_ABORT(in) ((in)->utils->abortAfter == int((in)->utils->draws.size()) ? 93 : 0)
 #define PF_WORLD_IS_DEEP(output) false
 #define FIX_2_FLOAT(x) ((x)/65536.0)
 #include "source.inc"
@@ -192,13 +194,14 @@ void tail() {
     host.copies = 100;
     in.current_time = 9999;
     auto p = plan();
-    assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 100);
-    printf("10000 x 100 (default sequence): %d time, %d params, %zu draws\n",
+    assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
+    printf("10000 x 100 (default sequence): %d time, %d params, %zu records\n",
            host.timeCalls, host.reads, p.draws.size());
     in.current_time = 400;
     host.second = true; host.copiesAt = {{400, 0}, {399, 2}};
     p = plan();
-    assert(p.draws.size() == 100 && p.sources.size() == 2);
+    assert(p.draws.size() == 2 && p.sources.size() == 2);
+    assert(p.draws[0].repeats == 98 && p.draws[1].repeats == 2);
     assert(p.sources[0].time == 2 && p.sources[1].time == 1);
     assert(p.sources[1].layer == SECOND_LAYER_DISK);
     host.keys.clear();
@@ -298,6 +301,23 @@ void tiles() {
     result.delete_pre_render_data_func(result.pre_render_data);
 }
 
+void cancellation() {
+    host = Host{};
+    host.sequence = 1; host.copies = 10000; host.limit = 10000;
+    Request request{{{0, 0, 64, 64}}, 8};
+    Result result{};
+    PF_PreRenderExtra pre{&request, &result, &host};
+    assert(!PreRender(&in, nullptr, &pre));
+    request.pre_render_data = result.pre_render_data;
+    const auto& p = *static_cast<LayerPack*>(result.pre_render_data);
+    assert(p.draws.size() == 1 && p.draws[0].repeats == 10000);
+    PF_SmartRenderExtra render{&request, &host};
+    host.abortAfter = 8;
+    assert(SmartRender(&in, &render) == 93);
+    assert(host.draws.size() == 8 && host.live.empty());
+    result.delete_pre_render_data_func(result.pre_render_data);
+}
+
 void geometry() {
     const auto m = CloneMatrix({0.5, 2, 45, 1, 2}, 2, true, 0.5, 8, 7);
     assert(std::abs(m.mat[0][1] + 1) < 1e-10 && std::abs(m.mat[1][0] + 1) < 1e-10);
@@ -315,7 +335,7 @@ void geometry() {
 
 void legacy() {
     host = Host{};
-    host.copies = 100;
+    host.copies = 100; host.sequence = 1;
     PF_OutData out{};
     PF_ParamDef input{}; input.u.ld = host.world;
     PF_ParamDef* params[] = {&input};
@@ -341,6 +361,7 @@ int main() {
     playback();
     smart();
     tiles();
+    cancellation();
     legacy();
     puts("PASS: planner, SmartFX and legacy callback tests");
 }
