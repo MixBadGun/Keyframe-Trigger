@@ -72,17 +72,13 @@ static PF_Rect MapRect(const PF_Rect& r, const PF_FloatMatrix& m, double padding
 	return {lo[0], lo[1], hi[0], hi[1]};
 }
 
-// Inverse-map the requested tile, allowing two source pixels for interpolation.
-static bool SourceRegion(const PF_FloatMatrix& m, const PF_Rect& tile, PF_Rect& region)
+// Shared by SmartFX requests and the standalone CUDA sampler.
+static bool InvertAffine(const PF_FloatMatrix& m, PF_FloatMatrix& inv)
 {
 	const double det = m.mat[0][0] * m.mat[1][1] - m.mat[0][1] * m.mat[1][0];
 	if (!std::isfinite(det) || det == 0 ||
 		!std::isfinite(m.mat[2][0]) || !std::isfinite(m.mat[2][1])) return false;
-	if (!HasArea(tile)) {
-		region = {};
-		return true;
-	}
-	PF_FloatMatrix inv = {{
+	inv = {{
 		{m.mat[1][1] / det, -m.mat[0][1] / det, 0},
 		{-m.mat[1][0] / det, m.mat[0][0] / det, 0},
 		{0, 0, 1}
@@ -90,6 +86,14 @@ static bool SourceRegion(const PF_FloatMatrix& m, const PF_Rect& tile, PF_Rect& 
 	for (int i = 0; i < 2; ++i) {
 		inv.mat[2][i] = -m.mat[2][0] * inv.mat[0][i] - m.mat[2][1] * inv.mat[1][i];
 	}
+	return true;
+}
+
+// Inverse-map the requested tile, allowing two source pixels for interpolation.
+static bool SourceRegion(const PF_FloatMatrix& m, const PF_Rect& tile, PF_Rect& region)
+{
+	PF_FloatMatrix inv{};
+	if (!InvertAffine(m, inv)) return false;
 	region = MapRect(tile, inv, 2);
 	return true;
 }
