@@ -1,5 +1,9 @@
 """Run with Python 3 in a VS x64 Native Tools prompt. No SDK or AE required."""
 from pathlib import Path
+import importlib.util
+import os
+import runpy
+import sys
 import subprocess
 import tempfile
 
@@ -17,8 +21,20 @@ cpp = source("KTrigger.cpp")
 code = header[header.index("enum {"):header.index('extern "C"')]
 code += source("KTrigger_Func.cpp").replace('#include "KTrigger.h"', '')
 code += cpp[cpp.index("struct Source {"):cpp.index('extern "C" DllExport')]
+if "--cuda" in sys.argv:
+    # Exercise the actual selector switch, not just the individual handlers.
+    code += cpp[cpp.rindex("PF_Err\nEffectMain("):]
 with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "source.inc").write_text(code, encoding="utf-8")
+    options = ["/I" + tmp, "/I" + str(repo)]
+    if "--cuda" in sys.argv:
+        runpy.run_path(str(repo / "GPU/ptx.py"))["embed"](Path(tmp) / "KTriggerPtx.h", test=True)
+        cuda = (Path(os.environ["CUDA_PATH"]) if os.environ.get("CUDA_PATH") else
+                Path(importlib.util.find_spec("triton").origin).parent / "backends/nvidia")
+        options += ["/DKTRIGGER_CUDA", "/DNOMINMAX", "/I" + str(cuda / "include"),
+                    str(cuda / "lib/x64/cuda.lib")]
+    if "--benchmark" in sys.argv:
+        options += ["/DKT_BENCHMARK"]
     subprocess.run(["cl", "/nologo", "/EHsc", "/O2", "/std:c++14", "/utf-8", "/W4",
-                    "/I" + tmp, str(here / "render.cpp")], cwd=tmp, check=True)
+                    *options, str(here / "render.cpp")], cwd=tmp, check=True)
     subprocess.run([str(Path(tmp) / "render.exe")], cwd=tmp, check=True)

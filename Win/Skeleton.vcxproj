@@ -319,7 +319,35 @@
       <OutputFile>$(IntDir)$(TargetName).bsc</OutputFile>
     </Bscmake>
   </ItemDefinitionGroup>
-  <ItemGroup>
+  <PropertyGroup Condition="'$(KTriggerCUDA)'=='true' And '$(Platform)'=='x64'">
+    <EnableKTriggerCUDA>true</EnableKTriggerCUDA>
+    <IntDir>$(Platform)\$(Configuration)CUDA\</IntDir>
+    <TargetName>KeyframeTrigger-CUDA</TargetName>
+    <OutDir Condition="'$(AE_PLUGIN_BUILD_DIR)'==''">$(ProjectDir)$(IntDir)</OutDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(EnableKTriggerCUDA)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>KTRIGGER_CUDA;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(IntDir);$(CUDA_PATH)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(EnableKTriggerCUDA)'=='true'">
+    <CustomBuild Include="..\GPU\Composite.cu">
+      <Message>Embedding CUDA PTX</Message>
+      <Command>python "$(ProjectDir)..\GPU\ptx.py" "$(IntDir)KTriggerPtx.h"</Command>
+      <AdditionalInputs>..\GPU\Batch.h;..\GPU\ptx.py</AdditionalInputs>
+      <Outputs>$(IntDir)KTriggerPtx.h</Outputs>
+    </CustomBuild>
+    <CustomBuild Include="..\SkeletonPiPL.r">
+      <Message>Compiling the CUDA PiPL</Message>
+      <Command>cl /nologo /DKTRIGGER_CUDA /I "$(ProjectDir)..\..\..\Headers" /EP "%(FullPath)" &gt; "$(IntDir)SkeletonPiPL.rr" || exit /b 1
+"$(ProjectDir)..\..\..\Resources\PiPLTool.exe" "$(IntDir)SkeletonPiPL.rr" "$(IntDir)SkeletonPiPL.rrc" || exit /b 1
+cl /nologo /DMSWindows /EP "$(IntDir)SkeletonPiPL.rrc" &gt; "$(IntDir)SkeletonPiPL.rc" || exit /b 1</Command>
+      <Outputs>$(IntDir)SkeletonPiPL.rc</Outputs>
+    </CustomBuild>
+    <ResourceCompile Include="$(IntDir)SkeletonPiPL.rc" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(EnableKTriggerCUDA)'!='true'">
     <CustomBuild Include="..\SkeletonPiPL.r">
       <Message Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Compiling the PiPL</Message>
       <Message Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">Compiling the PiPL</Message>
@@ -348,7 +376,7 @@ cl /D "MSWindows" /EP $(IntDir)%(Filename).rrc &gt;               "$(ProjectDir)
     </CustomBuild>
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="SkeletonPiPL.rc" />
+    <ResourceCompile Include="SkeletonPiPL.rc" Condition="'$(EnableKTriggerCUDA)'!='true'" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\..\Headers\AE_PluginData.h" />

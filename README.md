@@ -25,6 +25,21 @@ You can refer to the article below for information. Please note that the latest 
 * [v2.1 更新 & 使用例](https://www.bilibili.com/opus/1059827757801799682)
 * [v2.3 更新 & 使用例](https://www.bilibili.com/opus/1104365177069895705)
 
+## Windows x64：CPU 或 CUDA / Choose a build
+
+**默认是 CPU 版**，原有编译命令和 GitHub Actions 不需要 CUDA。可选 CUDA 版在同一个插件里保留 CPU 渲染器。两版的 Match Name 相同，**只安装其中一个**。
+
+在 SDK 的 `Examples\Effect\Keyframe-Trigger` 目录下，用 VS 2022 x64 Native Tools 命令行运行：
+
+```bat
+set "AE_PLUGIN_BUILD_DIR=%CD%\Win\x64\preview"
+msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:KTriggerCUDA=true /m
+```
+
+CUDA 版输出 `KeyframeTrigger-CUDA.aex`。构建需要 Python 3、Windows AE SDK 和 CUDA Toolkit；运行时按需加载 NVIDIA 驱动。AE 提供 CUDA、32 bpc、高质量、全通道非分场画面，且使用「向前覆盖」时可启用加速。其他模式、设备不兼容或计划超出安全范围时，自动交给 CPU。[完整编译、回退条件与验收步骤](tests/AE.md)
+
+CPU is the default. Use `/p:KTriggerCUDA=true` for the optional Windows x64 CUDA build with CPU fallback. Install one variant only. GPU rendering targets 32-bpc, high-quality, full-channel progressive frames in Normal (in front) mode.
+
 ## Windows x64 在线编译 / GitHub Actions
 
 推送到 `Better-Keyframe-Trigger` 时，[Windows x64](https://github.com/MixBadGun/Keyframe-Trigger/actions/workflows/windows.yml) 会运行 MSVC 模拟宿主测试并编译现有 PiPL 资源。没有 SDK 时，插件构建任务显示 **Skipped**，不生成插件。
@@ -37,9 +52,9 @@ Push to `Better-Keyframe-Trigger` to run the Windows checks. Set the repository 
 
 ## 开发与验证 Development
 
-本分支保留 2.5.x 参数顺序和磁盘 ID。插件仍走 CPU；[CUDA 实验与实测数据](experiments/cuda/README.md)独立运行。不要用新版直接覆盖保存 2.4 及更早版本的唯一工程文件。
+本分支保留 2.5.x 参数顺序和磁盘 ID。[GPU 渲染实现](GPU/SmartRender.h)与[早期独立实验](experiments/cuda/README.md)分开维护。不要用新版直接覆盖保存 2.4 及更早版本的唯一工程文件。
 
-This branch retains the 2.5.x parameter layout. The plug-in runs on CPU; the [CUDA benchmark](experiments/cuda/README.md) is standalone. Work on copies of older projects.
+This branch retains the 2.5.x parameter layout. The [original CUDA benchmark](experiments/cuda/README.md) is separate from the integrated GPU renderer. Work on copies of older projects.
 
 在 VS 2022 x64 Native Tools 命令行中运行 / Run in a VS 2022 x64 Native Tools prompt:
 

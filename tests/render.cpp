@@ -30,6 +30,9 @@ struct PF_EffectWorld {
     void* data;
     int width, height, rowbytes, origin_x, origin_y;
     PF_Rect extent_hint;
+#ifdef KTRIGGER_CUDA
+    void* device = nullptr;
+#endif
 };
 using PF_LayerDef = PF_EffectWorld;
 struct PF_ParamDef {
@@ -43,8 +46,20 @@ struct PF_ParamDef {
 struct PF_CompositeMode { int xfer, opacity, opacitySu; };
 struct PF_RenderRequest { PF_Rect rect; int preserve_rgb_of_zero_alpha, field; int channel_mask = PF_ChannelMask_ARGB; };
 struct PF_CheckoutResult { PF_Rect max_result_rect, result_rect; int ref_width, ref_height; bool solid; };
-struct Request { PF_RenderRequest output_request; int bitdepth; void* pre_render_data; };
-struct Result { PF_Rect result_rect, max_result_rect; void (*delete_pre_render_data_func)(void*); void* pre_render_data; bool solid; };
+#ifdef KTRIGGER_CUDA
+#include "GPUHost.h"
+#else
+struct SPBasicSuite;
+#endif
+struct Request {
+    PF_RenderRequest output_request;
+    int bitdepth;
+    void* pre_render_data;
+    const void* gpu_data = nullptr;
+    int what_gpu = 0;
+    unsigned device_index = 0;
+};
+struct Result { PF_Rect result_rect, max_result_rect; void (*delete_pre_render_data_func)(void*); void* pre_render_data; bool solid; int flags; };
 struct Host;
 struct PF_PreRenderExtra { Request* input; Result* output; Host* cb; };
 struct PF_SmartRenderExtra { Request* input; Host* cb; };
@@ -53,12 +68,13 @@ struct PF_InData {
     Host* utils;
     int current_time = 30, time_step = 1, total_time = 20000;
     unsigned time_scale = 30;
-    int effect_ref = 0, pica_basicP = 0, width = 64, height = 64;
+    SPBasicSuite* pica_basicP = nullptr;
+    int effect_ref = 0, width = 64, height = 64;
     int output_origin_x = 0, output_origin_y = 0, quality = 0, in_flags = 0, field = 0;
     Ratio downsample_x, downsample_y;
     PF_Handle frame_data = nullptr;
 };
-struct PF_OutData { PF_Handle frame_data; int width, height; struct { int h, v; } origin; };
+struct PF_OutData { int out_flags2; PF_Handle frame_data; int width, height; struct { int h, v; } origin; };
 
 void UnionLRect(PF_Rect* a, PF_Rect* b) {
     if (a->left >= a->right || a->top >= a->bottom) return;
@@ -75,10 +91,11 @@ struct Host {
     int sequence = 10, offset = 0, timeScale = 30, failParam = -1, failDraw = 0;
     int abortAfter = -1, transformPixels = 0;
     int mode = 1, lastMask = 0;
-    double scalePercent = 100;
+    double scalePercent = 100, angle = 0;
+    int centerX = 0, centerY = 0;
     bool solid = false;
     int solidTime = -1;
-    PF_Rect content{0, 0, 64, 64};
+    PF_Rect content{0, 0, 64, 64}, maxBounds{0, 0, 64, 64};
     int reads = 0, checkins = 0, timeCalls = 0, controls = 0, pixelCalls = 0, handles = 0;
     std::vector<int> transformTimes;
     std::vector<PF_FloatMatrix> draws;
@@ -86,6 +103,13 @@ struct Host {
     std::set<int> live;
     PF_EffectWorld world{buffer, 64, 64, 256, 0, 0, {0, 0, 64, 64}};
     PF_EffectWorld output = world;
+#ifdef KTRIGGER_CUDA
+    std::map<int, PF_EffectWorld> worlds;
+    size_t peak = 0;
+    int failCheckout = -1;
+    int cancelAfterInputs = -1;
+    std::map<int, double> startAt;
+#endif
     PF_Handle host_new_handle(size_t bytes) { ++handles; return new void*(::operator new(bytes)); }
     void* host_lock_handle(PF_Handle h) { return *h; }
     void host_unlock_handle(PF_Handle) {}
@@ -111,7 +135,7 @@ struct Host {
     int checkout_layer(int, int layer, int id, PF_RenderRequest* req, int time, int, int, PF_CheckoutResult* r) {
         assert(id > 0 && requests.emplace(id, req->rect).second);
         if (layer == 0 || second) {
-            r->max_result_rect = {0, 0, 64, 64};
+            r->max_result_rect = maxBounds;
             r->solid = solid || time == solidTime;
             lastMask = req->channel_mask;
             const auto& rect = req->rect;
@@ -122,8 +146,17 @@ struct Host {
         return 0;
     }
     int checkout_layer_pixels(int, int id, PF_EffectWorld** w) {
+#ifdef KTRIGGER_CUDA
+        if (id == failCheckout) return 73;
+#endif
         assert(requests.count(id) && live.insert(id).second);
-        ++pixelCalls; *w = &world; return 0;
+        ++pixelCalls;
+        *w = &world;
+#ifdef KTRIGGER_CUDA
+        if (worlds.count(id)) *w = &worlds.at(id);
+        peak = std::max(peak, live.size());
+#endif
+        return 0;
     }
     int checkin_layer_pixels(int, int id) { assert(live.erase(id)); return 0; }
     int checkout_output(int, PF_EffectWorld** w) { assert(!live.empty()); *w = &output; return 0; }
@@ -136,14 +169,27 @@ struct Host {
     }
 } host;
 struct AEGP_SuiteHandler {
-    explicit AEGP_SuiteHandler(int = 0) {}
+    explicit AEGP_SuiteHandler(SPBasicSuite* = nullptr) {}
     Host* ParamUtilsSuite3() { return &host; }
     Host* HandleSuite1() { return &host; }
 };
 int GetXferMode(int i) { return i == 1 ? PF_Xfer_IN_FRONT : 0; }
 #define PF_CHECKOUT_PARAM(in,id,t,dt,scale,p) (in)->utils->checkout(id,t,p)
 #define PF_CHECKIN_PARAM(in,p) (in)->utils->checkin(p)
+#ifdef KTRIGGER_CUDA
+enum PF_Cmd {
+    PF_Cmd_ABOUT, PF_Cmd_GLOBAL_SETUP, PF_Cmd_PARAMS_SETUP, PF_Cmd_FRAME_SETUP,
+    PF_Cmd_FRAME_SETDOWN, PF_Cmd_RENDER, PF_Cmd_SMART_PRE_RENDER, PF_Cmd_SMART_RENDER,
+    PF_Cmd_GPU_DEVICE_SETUP, PF_Cmd_GPU_DEVICE_SETDOWN, PF_Cmd_SMART_RENDER_GPU
+};
+// UI and host registration are not used by the render tests.
+int About(...) { return 0; }
+int GlobalSetup(...) { return 0; }
+int ParamsSetup(...) { return 0; }
+#define PF_ABORT(in) ((in)->utils->abortAfter == int((in)->utils->draws.size()) || (in)->utils->cancelAfterInputs == (in)->utils->pixelCalls ? 93 : 0)
+#else
 #define PF_ABORT(in) ((in)->utils->abortAfter == int((in)->utils->draws.size()) ? 93 : 0)
+#endif
 #define PF_WORLD_IS_DEEP(output) false
 #define FIX_2_FLOAT(x) ((x)/65536.0)
 #include "source.inc"
@@ -152,12 +198,18 @@ int Host::checkout(int id, int t, PF_ParamDef* p) {
     if (id == failParam) return 42;
     ++reads;
     switch (id) {
-    case ANCHOR_DISK: case ROTATE_DISK: break;
+    case ANCHOR_DISK: p->u.td = {centerX*65536, centerY*65536}; break;
+    case ROTATE_DISK: p->u.ad.value = int(angle * 65536); break;
     case COUNT_DISK: p->u.fs_d.value = copiesAt.count(t) ? copiesAt.at(t) : copies; break;
     case MAX_COUNT_DISK: p->u.fs_d.value = limit; break;
     case SKELETON_MAX_DUR: p->u.fs_d.value = 3; break;
     case PLAYRATE_DISK: p->u.fs_d.value = rate; break;
-    case START_TIME_DISK: p->u.fs_d.value = start; break;
+    case START_TIME_DISK:
+        p->u.fs_d.value = start;
+#ifdef KTRIGGER_CUDA
+        if (startAt.count(t)) p->u.fs_d.value = startAt.at(t);
+#endif
+        break;
     case OFFSET_COUNT_DISK: p->u.fs_d.value = sequence; break;
     case RETURN_DISK: case RETURN2_DISK: p->u.bd.value = pingpong; break;
     case IS_FROZEN_DISK: p->u.bd.value = frozen; break;
@@ -231,14 +283,14 @@ void neutralHistory() {
     host.reads = host.checkins = host.timeCalls = 0;
     in.current_time = 10200;
     host.flip = true;
-    assert(plan().draws.empty() && host.reads == 11 && host.timeCalls == 1);
+    assert(plan().draws.empty() && host.reads == 1 && host.timeCalls == 1);
     printf("Expired history: %d params, %d time\n", host.reads, host.timeCalls);
 }
 
 void playback() {
     host = Host{};
     host.keys = {15}; host.pingpong = true; host.sequence = 1; host.offset = 10;
-    in.current_time = 14; assert(plan().draws.empty());
+    in.current_time = 14; assert(plan().draws.empty() && host.reads == 0);
     in.current_time = 15; assert(plan().draws.front().matrix.mat[2][0] == 0);
     assert(SequenceState(3, 3, true, true) == 1 && SequenceState(3, 3, true, false) == 2);
     assert(SequenceState(3000000001LL, 0, true, true) == 3000000001.0);
@@ -455,6 +507,10 @@ void legacy() {
     in.frame_data = nullptr;
 }
 
+#ifdef KTRIGGER_CUDA
+#include "gpu_tests.h"
+#endif
+
 int main() {
     workload(1, 100, 30, 18, 1);
     workload(10, 10, 30, 54, 10);
@@ -469,5 +525,8 @@ int main() {
     cancellation();
     opaqueStack();
     legacy();
+#ifdef KTRIGGER_CUDA
+    testCuda();
+#endif
     puts("PASS: planner, SmartFX and legacy callback tests");
 }

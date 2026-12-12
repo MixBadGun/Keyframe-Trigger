@@ -21,6 +21,9 @@
 
 #include "KTrigger.h"
 #include <Smart_Utils.h>
+#ifdef KTRIGGER_CUDA
+#include "SPBasic.h"
+#endif
 #include <cstring>
 #include <map>
 #include <memory>
@@ -73,9 +76,9 @@ GlobalSetup (
 	out_data->out_flags2 |= PF_OutFlag2_SUPPORTS_THREADED_RENDERING |
 							PF_OutFlag2_SUPPORTS_SMART_RENDER |
 							PF_OutFlag2_FLOAT_COLOR_AWARE;
-							// PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 | 
-							// PF_OutFlag2_SUPPORTS_DIRECTX_RENDERING;
-	// out_data->out_flags = PF_OutFlag_DEEP_COLOR_AWARE;
+#ifdef KTRIGGER_CUDA
+	out_data->out_flags2 |= PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
+#endif
 	return PF_Err_NONE;
 }
 
@@ -368,7 +371,22 @@ struct Draw {
 	PF_FloatMatrix matrix;
 };
 
+#ifdef KTRIGGER_CUDA
+#include "GPU/Batch.h"
+namespace ktcuda {
+	struct Prepared {
+		Op op;
+		size_t drawIndex;
+		int slot;
+		bool flush;
+	};
+}
+#endif
+
 struct LayerPack {
+#ifdef KTRIGGER_CUDA
+	std::vector<ktcuda::Prepared> gpu;
+#endif
 	A_long xfer;
 	std::vector<Source> sources;
 	std::vector<Draw> draws;
@@ -448,22 +466,6 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 	PF_PreRenderExtra* smart = nullptr)
 {
 	const A_long now = in->current_time;
-	Samples sample(in);
-	const bool flip = sample.flag(IS_FLIP_DISK);
-	const bool frozen = sample.flag(IS_FROZEN_DISK);
-	const bool control = sample.flag(IS_CONTROL_DISK);
-	const bool reverse = sample.flag(RETURN_DISK);
-	const bool skipEnds = sample.flag(RETURN2_DISK);
-	const PF_FpLong duration = sample.slider(SKELETON_MAX_DUR, now);
-	const A_long sequence = static_cast<A_long>(sample.slider(OFFSET_COUNT_DISK, now));
-	const PF_FpLong rotateScale = sample.slider(ROTATE_SCALE_DISK, now) / 100;
-	// The previous comparison kept ceil(limit) clones for fractional limits.
-	const auto limit = static_cast<std::int64_t>(std::ceil(sample.slider(MAX_COUNT_DISK, now)));
-	PF_FpLong anchorX = 0, anchorY = 0;
-	sample.point(ANCHOR_DISK, now, anchorX, anchorY);
-	plan.xfer = sample.blendMode();
-	if (sample.err || limit <= 0) return sample.err;
-
 	auto* keys = suites.ParamUtilsSuite3();
 	// Ask the host for the latest trigger, including an exact hit at now. The
 	// trigger can have zero copies and still select the secondary layer for older keys.
@@ -473,6 +475,33 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 	PF_Err err = keys->PF_FindKeyframeTime(in->effect_ref, SKELETON_GAIN, now, in->time_scale,
 		PF_TimeDir_LESS_THAN_OR_EQUAL, &found, &latest, &tick, &scale);
 	if (err || !found) return err;
+
+	if (!scale || !in->time_scale) return PF_Err_BAD_CALLBACK_PARAM;
+	const auto keyTime = [&]() -> std::int64_t {
+		return scale == in->time_scale ? tick :
+			std::llround(static_cast<double>(tick) * in->time_scale / scale);
+	};
+	// Before the first trigger no parameters are needed. After the last
+	// live trigger only duration can change whether there is work to do.
+	const auto latestTime = keyTime();
+	if (now - latestTime > in->total_time) return PF_Err_NONE;
+	Samples sample(in);
+	const PF_FpLong duration = sample.slider(SKELETON_MAX_DUR, now);
+	if (sample.err || static_cast<double>(now - latestTime) / in->time_scale > duration)
+		return sample.err;
+	const bool flip = sample.flag(IS_FLIP_DISK);
+	const bool frozen = sample.flag(IS_FROZEN_DISK);
+	const bool control = sample.flag(IS_CONTROL_DISK);
+	const bool reverse = sample.flag(RETURN_DISK);
+	const bool skipEnds = sample.flag(RETURN2_DISK);
+	const A_long sequence = static_cast<A_long>(sample.slider(OFFSET_COUNT_DISK, now));
+	const PF_FpLong rotateScale = sample.slider(ROTATE_SCALE_DISK, now) / 100;
+	// The previous comparison kept ceil(limit) clones for fractional limits.
+	const auto limit = static_cast<std::int64_t>(std::ceil(sample.slider(MAX_COUNT_DISK, now)));
+	PF_FpLong anchorX = 0, anchorY = 0;
+	sample.point(ANCHOR_DISK, now, anchorX, anchorY);
+	plan.xfer = sample.blendMode();
+	if (sample.err || limit <= 0) return sample.err;
 
 	// Record ranges backwards from the tail. Only flip and sequence position need
 	// the absolute index; otherwise no keys before the visible tail matter.
@@ -488,8 +517,7 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 			if (err) return err;
 		}
 		if (!scale || !in->time_scale) return PF_Err_BAD_CALLBACK_PARAM;
-		const auto time = scale == in->time_scale ? tick :
-			std::llround(static_cast<double>(tick) * in->time_scale / scale);
+		const auto time = i == latest ? latestTime : keyTime();
 		const auto age = now - time;
 		if (age > in->total_time || time < (std::numeric_limits<A_long>::min)()) break;
 		const bool active = static_cast<double>(age) / in->time_scale <= duration;
@@ -731,6 +759,10 @@ static A_long CheckoutId(size_t source)
 	return 2 * static_cast<A_long>(source) + 1; // Even IDs are metadata probes.
 }
 
+#ifdef KTRIGGER_CUDA
+#include "GPU/SmartRender.h"
+#endif
+
 static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extra)
 {
 	AEGP_SuiteHandler suites(in_data->pica_basicP);
@@ -785,6 +817,16 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 	extra->output->max_result_rect = area;
 	extra->output->result_rect = visible;
 	extra->output->solid = plan->opaqueCopy;
+#ifdef KTRIGGER_CUDA
+	// Decline unsupported requests here, while AE can still supply CPU worlds.
+	extra->output->flags &= ~PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
+	try {
+		if (ktcuda::prepare(in_data, extra, *plan))
+			extra->output->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
+	} catch (const std::bad_alloc&) {
+		// GPU metadata is optional; the completed CPU plan is still usable.
+	}
+#endif
 	extra->output->delete_pre_render_data_func = DeletePlan;
 	extra->output->pre_render_data = plan.release();
 	return PF_Err_NONE;
@@ -946,6 +988,17 @@ EffectMain(
 								output);
 				break;
 
+#ifdef KTRIGGER_CUDA
+			case PF_Cmd_GPU_DEVICE_SETUP:
+				err = ktcuda::setup(in_data, out_data, static_cast<PF_GPUDeviceSetupExtra*>(extra));
+				break;
+			case PF_Cmd_GPU_DEVICE_SETDOWN:
+				err = ktcuda::setdown(static_cast<PF_GPUDeviceSetdownExtra*>(extra));
+				break;
+			case PF_Cmd_SMART_RENDER_GPU:
+				err = ktcuda::render(in_data, static_cast<PF_SmartRenderExtra*>(extra));
+				break;
+#endif
 			case PF_Cmd_SMART_PRE_RENDER:
 				err = PreRender(in_data, out_data, (PF_PreRenderExtra*)extra);
 				break;

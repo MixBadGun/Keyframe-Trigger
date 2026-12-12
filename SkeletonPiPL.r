@@ -52,7 +52,11 @@ resource 'PiPL' (16000) {
 		0x02000206 /* wide time, non-param vary, expand buffer, deep color */
 		},
 		AE_Effect_Global_OutFlags_2 {
-		0x08001400 /* 0x08001400 */
+#ifdef KTRIGGER_CUDA
+		0x0A001400 /* CPU flags plus PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 */
+#else
+		0x08001400
+#endif
 		},
 		/* [11] */
 		AE_Effect_Match_Name {

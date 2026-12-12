@@ -1,6 +1,6 @@
 # Windows x64 编译与 AE 对照清单
 
-用 `Better-Keyframe-Trigger` 分支和本轮优化前的 `4e88f37` 做对照。两者都是 CPU 插件，不需要 CUDA。使用工程副本，每次仅加载一个同名插件，切换版本后重启 AE。
+用 `Better-Keyframe-Trigger` 的同一提交分别构建 CPU 版和 CUDA 版。默认 CPU 版不需要 CUDA Toolkit 或 Python。使用工程副本，每次仅加载一个同名插件，切换版本后重启 AE。
 
 ## 本地编译
 
@@ -12,7 +12,37 @@ set "AE_PLUGIN_BUILD_DIR=%CD%\Win\x64\preview"
 msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:TargetName=KeyframeTrigger /m
 ```
 
-产物：`Win\x64\preview\KeyframeTrigger.aex`。分开保存两版产物，以提交号区分。编译失败请记录 SDK 版本、第一处编译或链接错误及对应文件行号。
+CPU 产物：`Win\x64\preview\KeyframeTrigger.aex`。
+
+**可选 CUDA 版**：在同一窗口中确认 Python 3 和 CUDA Toolkit 已配置。建议按 [Adobe GPU 构建说明](https://ae-plugins.docsforadobe.dev/intro/gpu-build-instructions/) 选择版本，例如 AE 25.4 / 27.0 x64 使用 CUDA 12.8。运行：
+
+```bat
+python --version
+"%CUDA_PATH%\bin\nvcc.exe" --version
+msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:KTriggerCUDA=true /m
+dumpbin /dependents "%AE_PLUGIN_BUILD_DIR%\KeyframeTrigger-CUDA.aex"
+```
+
+CUDA 产物：`Win\x64\preview\KeyframeTrigger-CUDA.aex`。使用独立的中间目录和 PiPL。PTX（compute_75）嵌入插件，不必复制 .cu、.ptx 或 CUDA 运行库。依赖列表不应含 nvcuda.dll 或 cudart。编译失败时记录 SDK 和 Toolkit 版本、第一处错误和文件行号。
+
+## 确认走的是哪条渲染路径
+
+1. 使用 CUDA 版，项目选择 Mercury GPU 加速 (CUDA)，32 bpc，图层最佳质量，非分场，向前覆盖。用有半透明边缘的素材和多个触发，检查 RGB、Alpha、负坐标、子像素变换及 HDR。用调试器在 `ktcuda::render` 或 NVIDIA 性能工具中确认 `ktComposite` 有执行；只看导出速度不能确认 GPU 生效。
+2. 保留该插件，分别切换到仅软件、8/16 bpc、相加模式。确认命中 `SmartRender` CPU 路径，并和同配置 CPU 版比较。打开多帧渲染，测试中断和续播；有条件时在无 NVIDIA 驱动的机器上检查插件能否加载。
+3. 设备初始化时，CUDA 上下文、驱动或 PTX 不可用则拒绝设备。预渲染时检查格式、请求和输入生命周期，再决定是否设置 GPU 标志。每批最多 32 条绘制、256 次混合；长重复分批且共享源帧。最多同时持有 4 个源，按最大有效输入矩形估算 512 MiB 预算（不含输出、行填充和宿主缓存）。无法安排输入生命周期、超过 4096 条分批后的绘制记录，或变换超出定点范围时返回 CPU。
+4. [AE 的 GPU 回调](https://ae-plugins.docsforadobe.dev/effect-basics/command-selectors/)只提供设备缓冲。若已经进入 GPU 渲染才发生设备或内核故障，当前帧会报错，后续预渲染不再使用该设备，直到重新初始化。不要把当前帧失败当作成功回退。
+
+## 无 AE 的开发测试
+
+```bat
+python tests/run.py
+python tests/run.py --cuda
+python tests/run.py --cuda --benchmark
+```
+
+第一条只用 MSVC 和 Python。后两条需要 NVIDIA 显卡，使用真实 CUDA 驱动和内核，模拟 AE 回调。无 Toolkit 的开发机也可用 Windows CUDA 版 PyTorch 的 NVRTC 和 Triton 的驱动头文件及导入库运行测试。测试比较双精度参考、非对齐行距、裁剪原点、旋转翻转、重复与跨批复用，并检查回退、取消和出错时的释放。参考算法为预乘色双线性采样；AE 自身的采样与混合仍需实测。
+
+`--benchmark` 额外测 3840×2160 输出，预热 3 次取 9 次中位数，覆盖 100 个小图、24 个旋转全帧和 100 次同源重复。计时含 GPU 渲染回调及同步，不含预渲染、输入上传、上游取帧和 AE 调度。
 
 ## 先比画面，再计时
 

@@ -1,0 +1,246 @@
+// Run the plug-in selectors on actual device memory, with simulated AE callbacks.
+#pragma once
+#include <array>
+#include <chrono>
+
+namespace {
+void checked(CUresult result) {
+    if (result != CUDA_SUCCESS) {
+        const char* msg = nullptr;
+        cuGetErrorString(result, &msg);
+        std::fprintf(stderr, "CUDA error %d: %s\n", int(result), msg ? msg : "?");
+        std::exit(1);
+    }
+}
+
+using Float4 = std::array<float, 4>;
+
+struct DevicePixels {
+    std::vector<Float4> cpu;
+    CUdeviceptr device{};
+    DevicePixels(int seed, PF_EffectWorld& w, int x, int y, int width, int height, int pitch)
+        : cpu(pitch * height, Float4{{-9, -9, -9, -9}}) {
+        if (seed) {
+            for (int j = 0; j < height; ++j) for (int i = 0; i < width; ++i) {
+                float a = ((seed + 7*i + 3*j)%17) / 16.f;
+                cpu[j*pitch+i] = {{-a*.25f, a*seed*.07f, a*i*.04f, a}};
+            }
+        }
+        checked(cuMemAlloc(&device, bytes()));
+        checked(cuMemcpyHtoD(device, cpu.data(), bytes()));
+        w = {nullptr, width, height, pitch*16, x, y, {}, reinterpret_cast<void*>(device)};
+    }
+    size_t bytes() const { return cpu.size()*sizeof(Float4); }
+    ~DevicePixels() { cuMemFree(device); }
+};
+
+void rejected(Request req) {
+    Result out{};
+    out.flags = PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
+    PF_PreRenderExtra pre{&req, &out, &host};
+    assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
+    assert(!(out.flags & PF_RenderOutputFlag_GPU_RENDER_POSSIBLE));
+    req.pre_render_data = out.pre_render_data;
+    PF_SmartRenderExtra cpu{&req, &host};
+    host.output.rowbytes = 64*16;
+    host.draws.clear();
+    assert(!EffectMain(PF_Cmd_SMART_RENDER, &in, nullptr, nullptr, nullptr, &cpu) && !host.draws.empty() && host.live.empty());
+    out.delete_pre_render_data_func(out.pre_render_data);
+    host.requests.clear();
+}
+
+void compareGpu(Request req, const char* name, bool fail = false) {
+    Result result{};
+    PF_PreRenderExtra pre{&req, &result, &host};
+    assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
+    assert(result.flags & PF_RenderOutputFlag_GPU_RENDER_POSSIBLE);
+    req.pre_render_data = result.pre_render_data;
+    const auto& plan = *static_cast<const LayerPack*>(req.pre_render_data);
+    const auto& r = req.output_request.rect;
+    const int width = r.right-r.left, height = r.bottom-r.top, pitch = width+5;
+    DevicePixels out(0, host.output, r.left, r.top, width, height, pitch);
+    std::vector<std::unique_ptr<DevicePixels>> frames;
+    for (size_t i = 0; i < plan.sources.size(); ++i) {
+        frames.emplace_back(new DevicePixels(int(i+1), host.worlds[CheckoutId(i)], 1, 2, 63, 62, 66));
+    }
+    PF_SmartRenderExtra render{&req, &host};
+    if (fail) host.failCheckout = CheckoutId(2);
+    const auto err = EffectMain(PF_Cmd_SMART_RENDER_GPU, &in, nullptr, nullptr, nullptr, &render);
+    assert(host.live.empty() && host.peak <= ktcuda::maxLive);
+    if (fail || host.cancelAfterInputs >= 0) {
+        assert(err == (fail ? 73 : 93));
+        result.delete_pre_render_data_func(result.pre_render_data);
+        return;
+    }
+    assert(!err && host.pixelCalls == int(frames.size()));
+    checked(cuMemcpyDtoH(out.cpu.data(), out.device, out.bytes()));
+    double maxError = 0;
+    for (int row = 0; row < height; ++row) for (int col = 0; col < pitch; ++col) {
+        const auto& actual = out.cpu[row*pitch+col];
+        if (col >= width) {
+            for (auto c : actual) assert(c == -9);
+            continue;
+        }
+        double dst[4]{};
+        for (const Draw& d : plan.draws) {
+            PF_FloatMatrix inv{};
+            assert(InvertAffine(d.matrix, inv));
+            const auto& m = inv.mat;
+            double x = r.left+col+.5, y = r.top+row+.5;
+            double u = x*m[0][0]+y*m[1][0]+m[2][0]-1.5;
+            double v = x*m[0][1]+y*m[1][1]+m[2][1]-2.5;
+            double p[4]{};
+            for (int j = int(floor(v)); j <= int(floor(v))+1; ++j) {
+                for (int i = int(floor(u)); i <= int(floor(u))+1; ++i) {
+                    if (i < 0 || i >= 63 || j < 0 || j >= 62) continue;
+                    const auto& src = frames[d.source]->cpu[j*66+i];
+                    double w = (1-std::abs(u-i))*(1-std::abs(v-j));
+                    for (int c = 0; c < 4; ++c) p[c] += w*src[c];
+                }
+            }
+            for (int n = 0; n < d.repeats; ++n)
+                for (int c = 0; c < 4; ++c) dst[c] = p[c]+(1-p[3])*dst[c];
+        }
+        for (int c = 0; c < 4; ++c) {
+            assert(std::isfinite(actual[c]));
+            maxError = std::max(maxError, std::abs(actual[c]-dst[c]));
+        }
+    }
+    printf("%s: %zu ops, %d inputs, peak %zu, max error %.8g\n", name, plan.gpu.size(),
+           host.pixelCalls, host.peak, maxError);
+    assert(maxError < 1e-5);
+    result.delete_pre_render_data_func(result.pre_render_data);
+}
+
+#ifdef KT_BENCHMARK
+// Real device timings for the integrated callback, excluding setup and test uploads.
+void benchmark(Request req, const char* label, int w, int h, int copies, int sequence) {
+    host = Host{};
+    host.copies = copies;
+    host.sequence = sequence;
+    host.content = host.maxBounds = {0, 0, w, h};
+    host.offset = w == 128 ? 37 : 0;
+    host.angle = sequence == 24 ? 7.5 : 0;
+    host.centerX = w/2;
+    host.centerY = h/2;
+    req.output_request.rect = {0, 0, 3840, 2160};
+    DevicePixels src(1, host.world, 0, 0, w, h, w);
+    DevicePixels dst(0, host.output, 0, 0, 3840, 2160, 3840);
+    Result result{};
+    PF_PreRenderExtra pre{&req, &result, &host};
+    assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
+    assert(result.flags & PF_RenderOutputFlag_GPU_RENDER_POSSIBLE);
+    req.pre_render_data = result.pre_render_data;
+    PF_SmartRenderExtra render{&req, &host};
+    const auto& plan = *static_cast<const LayerPack*>(req.pre_render_data);
+    const auto batches = 1 + std::count_if(plan.gpu.begin(), plan.gpu.end(),
+        [](const ktcuda::Prepared& op) { return op.flush; });
+    std::vector<double> times;
+    for (int i = 0; i < 12; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        assert(!EffectMain(PF_Cmd_SMART_RENDER_GPU, &in, nullptr, nullptr, nullptr, &render) && host.live.empty());
+        const auto dt = std::chrono::steady_clock::now() - start;
+        if (i >= 3) times.push_back(std::chrono::duration<double, std::milli>(dt).count());
+    }
+    std::sort(times.begin(), times.end());
+    printf("4K %s: %zu ops, %d batches, %.3f ms median\n", label, plan.gpu.size(), int(batches), times[4]);
+    result.delete_pre_render_data_func(result.pre_render_data);
+}
+
+#endif
+
+void testCuda() {
+    checked(cuInit(0));
+    CUdevice gpu;
+    CUcontext ctx;
+    CUstream stream;
+    checked(cuDeviceGet(&gpu, 0));
+    checked(cuDevicePrimaryCtxRetain(&ctx, gpu));
+    checked(cuCtxSetCurrent(ctx));
+    checked(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+    SPBasicSuite suitesMock{};
+    suitesMock.gpu.info = {PF_GPU_Framework_CUDA, true, ctx, stream};
+    in = PF_InData{&host};
+    in.pica_basicP = &suitesMock;
+    in.quality = PF_Quality_HI;
+    PF_GPUDeviceSetupInput info{};
+    PF_GPUDeviceSetupOutput state{};
+    PF_GPUDeviceSetupExtra setup{&info, &state};
+    PF_OutData output{};
+    output.out_flags2 = PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
+    assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETUP, &in, &output, nullptr, nullptr, &setup) && !state.gpu_data && !output.out_flags2);
+    info.what_gpu = PF_GPU_Framework_CUDA;
+    suitesMock.gpu.info.compatibleB = false;
+    assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETUP, &in, &output, nullptr, nullptr, &setup) && !state.gpu_data && !output.out_flags2);
+    suitesMock.gpu.info.compatibleB = true;
+    assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETUP, &in, &output, nullptr, nullptr, &setup) && state.gpu_data && output.out_flags2);
+    Request req{{{3, 5, 54, 50}}, 32, nullptr, state.gpu_data, PF_GPU_Framework_CUDA, 0};
+    host = Host{};
+    auto other = req;
+    other.bitdepth = 16; rejected(other);
+    other.bitdepth = 8; rejected(other);
+    other = req; other.what_gpu = 1; rejected(other);
+    other = req; other.gpu_data = nullptr; rejected(other);
+    other = req; other.output_request.field = 1; rejected(other);
+    other = req; other.output_request.channel_mask = PF_ChannelMask_ALPHA; rejected(other);
+    host.mode = 5; rejected(req);
+    host = Host{};
+    host.sequence = 1; host.copies = host.limit = 300;
+    compareGpu(req, "Long repeat split");
+    // Five sources each needed twice cannot fit the four-world budget.
+    host = Host{};
+    host.rate = 0;
+    host.keys = {0,1,2,3,4,5,6,7,8,9};
+    for (int i = 0; i < 10; ++i) host.startAt[i] = i%5;
+    rejected(req);
+    // The same ID can stay open across a batch while others are evicted.
+    host.startAt[4] = 0; host.startAt[6] = 5; host.startAt[7] = 6;
+    host.startAt[8] = 7; host.startAt[9] = 0;
+    host.peak = 0; host.pixelCalls = 0;
+    compareGpu(req, "Interleaved reuse");
+    host = Host{};
+    host.sequence = 1; host.copies = 100;
+    compareGpu(req, "Repeated over");
+    host = Host{};
+    host.offset = 1; host.copies = 67; host.sequence = 6;
+    host.scalePercent = 97.5;
+    compareGpu(req, "Subpixel batches");
+    host = Host{};
+    host.offset = 1; host.copies = 67;
+    host.cancelAfterInputs = 1;
+    compareGpu(req, "Cancel after asynchronous batch");
+    host = Host{};
+    host.keys = {0, 2, 4, 8, 9, 12, 17, 20, 21, 22, 23, 24};
+    host.offset = 1;
+    compareGpu(req, "Streaming");
+    host = Host{};
+    host.keys = {0, 2, 4, 8};
+    compareGpu(req, "Checkout failure", true);
+    host = Host{};
+    host.keys = {4, 14, 20};
+    host.angle = 15; host.centerX = 32; host.centerY = 32; host.flip = true;
+    compareGpu(req, "Rotation and flip");
+#ifdef KT_BENCHMARK
+    benchmark(req, "100 small sprites", 128, 96, 100, 100);
+    benchmark(req, "24 rotated full frames", 3840, 2160, 24, 24);
+    benchmark(req, "100 repeats", 3840, 2160, 100, 1);
+#endif
+    host = Host{};
+    host.world.rowbytes = 17;
+    Result result{};
+    PF_PreRenderExtra pre{&req, &result, &host};
+    assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
+    req.pre_render_data = result.pre_render_data;
+    PF_SmartRenderExtra render{&req, &host};
+    assert(EffectMain(PF_Cmd_SMART_RENDER_GPU, &in, nullptr, nullptr, nullptr, &render) && host.live.empty());
+    result.delete_pre_render_data_func(result.pre_render_data);
+    host = Host{};
+    rejected(req); // A bad device layout disables subsequent GPU requests.
+    PF_GPUDeviceSetdownInput release{state.gpu_data};
+    PF_GPUDeviceSetdownExtra end{&release};
+    assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETDOWN, &in, &output, nullptr, nullptr, &end) && !suitesMock.acquired);
+    checked(cuStreamDestroy(stream));
+    checked(cuDevicePrimaryCtxRelease(gpu));
+    puts("PASS: real CUDA dispatch, fallback, lifetime and error handling");
+}
+}
