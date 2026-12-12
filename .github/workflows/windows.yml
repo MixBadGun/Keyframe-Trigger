@@ -1,0 +1,87 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [Better-Keyframe-Trigger]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: MSVC regression tests and PiPL resource
+    runs-on: windows-2022
+    timeout-minutes: 10
+    outputs:
+      sdk: ${{ steps.config.outputs.sdk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile and run mock host tests
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          python tests\run.py || exit /b 1
+          rc /nologo /fo "%RUNNER_TEMP%\SkeletonPiPL.res" Win\SkeletonPiPL.rc
+      - name: Check for private SDK
+        id: config
+        env:
+          HAS_SDK: ${{ secrets.AE_SDK_URL != '' }}
+        run: |
+          "sdk=$env:HAS_SDK" >> $env:GITHUB_OUTPUT
+          if ($env:HAS_SDK -ne 'true') {
+            Write-Host '::notice::AE_SDK_URL is not configured. Skipping the plug-in build.'
+            '### Tests only — no .aex built' >> $env:GITHUB_STEP_SUMMARY
+            'Configure the AE_SDK_URL Actions secret and re-run all jobs.' >> $env:GITHUB_STEP_SUMMARY
+          }
+
+  plugin:
+    name: Build KeyframeTrigger.aex (Release x64)
+    needs: checks
+    if: needs.checks.outputs.sdk == 'true' && github.ref == 'refs/heads/Better-Keyframe-Trigger'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: Examples/Effect/KeyframeTrigger
+      - name: Prepare Adobe SDK in the layout expected by Win/KTrigger.sln
+        env:
+          AE_SDK_URL: ${{ secrets.AE_SDK_URL }}
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'sdk.zip'
+          $sdk = Join-Path $env:RUNNER_TEMP 'sdk'
+          if ($env:AE_SDK_URL -notmatch '^https://') { throw 'Expected a private HTTPS URL.' }
+          try {
+            Invoke-WebRequest -Uri $env:AE_SDK_URL -OutFile $zip -TimeoutSec 180
+          } catch {
+            throw 'SDK download failed. Check the private link and its expiration.'
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $sdk
+          $roots = @(Get-ChildItem $sdk -Recurse -File -Filter AE_Effect.h |
+            Where-Object { $_.Directory.Name -eq 'Headers' } |
+            ForEach-Object { $_.Directory.Parent.FullName } |
+            Where-Object { (Test-Path "$_\Resources\PiPLtool.exe") -and (Test-Path "$_\Util\Smart_Utils.cpp") })
+          if ($roots.Count -ne 1) { throw 'Expected one Windows SDK with Headers, Resources and Util.' }
+          foreach ($dir in 'Headers', 'Resources', 'Util') {
+            Copy-Item -LiteralPath (Join-Path $roots[0] $dir) -Destination Examples -Recurse
+          }
+      - name: Rebuild and verify plug-in exports
+        shell: cmd
+        working-directory: Examples/Effect/KeyframeTrigger
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          set "AE_PLUGIN_BUILD_DIR=%GITHUB_WORKSPACE%\dist"
+          msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:TargetName=KeyframeTrigger /m /v:minimal || exit /b 1
+          dumpbin /exports "%AE_PLUGIN_BUILD_DIR%\KeyframeTrigger.aex" > "%RUNNER_TEMP%\exports.txt" || exit /b 1
+          findstr /C:"EffectMain" "%RUNNER_TEMP%\exports.txt" || exit /b 1
+          findstr /C:"PluginDataEntryFunction2" "%RUNNER_TEMP%\exports.txt" || exit /b 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: KeyframeTrigger-windows-x64
+          path: dist/KeyframeTrigger.aex
+          if-no-files-found: error
+          retention-days: 7
