@@ -4,6 +4,8 @@
 */
 
 #include "KTrigger_Strings.h"
+#include <string>
+#include <unordered_map>
 
 typedef struct {
 	A_u_long	index;
@@ -248,32 +250,20 @@ TableString		ja_strs[StrID_NUMTYPES] = {
 };
 
 
+// 使用 hash map 提高语言查找效率
+static const std::unordered_map<std::string, TableString*> langMap = {
+    {"zh_CN", zh_strs},
+    {"en_US", en_strs},
+    {"ko_KR", ko_strs},
+    {"ja_JP", ja_strs}
+};
+
 char	*GetStringPtr(int strNum, A_char* lang_tagZ = nullptr)
 {
 	if (lang_tagZ) {
-		if (strcmp(lang_tagZ, "zh_CN") == 0){
-			return zh_strs[strNum].str;
-		}
-		if (strcmp(lang_tagZ, "en_US") == 0) {
-			return en_strs[strNum].str;
-		}
-		if (strcmp(lang_tagZ, "fr_FR") == 0) {
-			// TODO...
-		}
-		if (strcmp(lang_tagZ, "de_DE") == 0) {
-			// TODO...
-		}
-		if (strcmp(lang_tagZ, "it_IT") == 0) {
-			// TODO...
-		}
-		if (strcmp(lang_tagZ, "ja_JP") == 0) {
-			// TODO...
-		}
-		if (strcmp(lang_tagZ, "ko_KR") == 0) {
-			// TODO...
-		}
-		if (strcmp(lang_tagZ, "es_ES") == 0) {
-			// TODO...
+		auto it = langMap.find(lang_tagZ);
+		if (it != langMap.end()) {
+			return it->second[strNum].str;
 		}
 	}
 	return en_strs[strNum].str;

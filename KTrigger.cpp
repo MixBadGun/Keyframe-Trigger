@@ -62,6 +62,9 @@ GlobalSetup (
 {
 	AEGP_SuiteHandler	suites(in_data->pica_basicP);
 
+	// 检测 CPU 特性以启用最优 SIMD 指令集
+	DetectCPUFeatures();
+
 	suites.AppSuite6()->PF_AppGetLanguage(lang_tagZ);
 
 	out_data->my_version = PF_VERSION(	PLUGIN_MAJOR_VERSION, 
@@ -199,15 +202,6 @@ ParamsSetup (
 		IS_FLIP_DISK_ID);
 
 	AEFX_CLR_STRUCT(def);
-
-	//// 已弃用
-
-	// PF_ADD_POPUP(STR(StrID_Switch_Param_Name),
-	// 	2,
-	// 	1,
-	// 	STR(StrID_Switch_Popup_Choices),
-	// 	SWITCH_DISK_ID);
-	// AEFX_CLR_STRUCT(def);
 
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Offset_Count_Param_Name),
 		0,
@@ -425,10 +419,10 @@ CalcLayerPack(
 ){
 	PF_Err err = PF_Err_NONE;
 
-	// ?????????
+	// 获取当前时间
 	const A_long ctime = in_data->current_time;
 
-	// ???????
+	// 签出不变的参数（在循环外签出一次，提高性能）
 	PF_ParamDef isflipDef, isfrozenDef, maxdurDef, offsetcountDef, isconDef,
 		returnDef, return2Def, rotatescaleDef, xferDef, anchorDef, countDef, maxcountDef;
 	AEFX_CLR_STRUCT(isflipDef);
@@ -437,83 +431,39 @@ CalcLayerPack(
 	AEFX_CLR_STRUCT(offsetcountDef);
 	AEFX_CLR_STRUCT(returnDef);
 	AEFX_CLR_STRUCT(return2Def);
-	// AEFX_CLR_STRUCT(switchDef);
 	AEFX_CLR_STRUCT(rotatescaleDef);
 	AEFX_CLR_STRUCT(xferDef);
 	AEFX_CLR_STRUCT(anchorDef);
 	AEFX_CLR_STRUCT(countDef);
 	AEFX_CLR_STRUCT(maxcountDef);
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		IS_FLIP_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&isflipDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		IS_FROZEN_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&isfrozenDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		MAX_DUR_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&maxdurDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		OFFSET_COUNT_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&offsetcountDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		IS_CONTROL_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&isconDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		RETURN_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&returnDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		RETURN2_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&return2Def));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		ROTATE_SCALE_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&rotatescaleDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		XFER_MODE_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&xferDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		ANCHOR_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&anchorDef));
-	ERR(PF_CHECKOUT_PARAM(in_data,
-		MAX_COUNT_DISK_ID,
-		ctime,
-		in_data->time_step,
-		in_data->time_scale,
-		&maxcountDef));
+	
+	ERR(PF_CHECKOUT_PARAM(in_data, IS_FLIP_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &isflipDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, IS_FROZEN_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &isfrozenDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, MAX_DUR_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &maxdurDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, OFFSET_COUNT_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &offsetcountDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, IS_CONTROL_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &isconDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, RETURN_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &returnDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, RETURN2_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &return2Def));
+	ERR(PF_CHECKOUT_PARAM(in_data, ROTATE_SCALE_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &rotatescaleDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, XFER_MODE_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &xferDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, ANCHOR_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &anchorDef));
+	ERR(PF_CHECKOUT_PARAM(in_data, MAX_COUNT_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &maxcountDef));
 
-	PF_FpLong anchor_x = FIX_2_FLOAT(anchorDef.u.td.x_value);
-	PF_FpLong anchor_y = FIX_2_FLOAT(anchorDef.u.td.y_value);
+	// 缓存参数值，避免重复访问
+	const PF_FpLong anchor_x = FIX_2_FLOAT(anchorDef.u.td.x_value);
+	const PF_FpLong anchor_y = FIX_2_FLOAT(anchorDef.u.td.y_value);
+	const A_long xfer_mode = xferDef.u.pd.value;
+	const A_Boolean is_flip = isflipDef.u.bd.value;
+	const A_Boolean is_frozen = isfrozenDef.u.bd.value;
+	const PF_FpLong max_dur = maxdurDef.u.fs_d.value;
+	const A_long offset_count = offsetcountDef.u.fs_d.value;
+	const A_Boolean is_control = isconDef.u.bd.value;
+	const A_Boolean is_return = returnDef.u.bd.value;
+	const A_Boolean is_return2 = return2Def.u.bd.value;
+	const PF_FpLong rotate_scale = rotatescaleDef.u.fs_d.value / 100;
+	const A_long max_count = maxcountDef.u.fs_d.value;
 
-	layerPack->xfer = xferDef.u.pd.value;
+	layerPack->xfer = xfer_mode;
 
 	A_long keyframes = 0;
 	ERR(suites.ParamUtilsSuite3()->PF_GetKeyframeCount(in_data->effect_ref,
@@ -611,7 +561,7 @@ CalcLayerPack(
 
 			ApplyTranslateMatrix(anchor_x, anchor_y, &matrix);
 
-			// ?????????
+			// 签出起始时间参数
 			PF_ParamDef startTimeDef;
 			AEFX_CLR_STRUCT(startTimeDef);
 			ERR(PF_CHECKOUT_PARAM(
@@ -1051,8 +1001,6 @@ PreRender(
 	PF_OutData* out_data,
 	PF_PreRenderExtra* extra)
 {
-	// extra->output->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
-
 	extra->output->flags |= PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS;
 
 	PF_Err err = PF_Err_NONE;
@@ -1237,21 +1185,7 @@ SmartRender(
 	PF_Err				err = PF_Err_NONE,
 		err2 = PF_Err_NONE;
 
-	//// 很抱歉，实现GPU确实太麻烦了，所以没有了。。。
-	// if(use_gpu){
-	// 	ERR(SmartRenderGPU(
-	// 		in_data,
-	// 		out_data,
-	// 		extra
-	// 	));
-	// } else {
-
-	ERR(SmartRenderCPU(
-		in_data,
-		out_data,
-		extra
-	));
-	// }
+	ERR(SmartRenderCPU(in_data, out_data, extra));
 	return err;
 }
 
@@ -1339,16 +1273,6 @@ EffectMain(
 				err = SmartRender(in_data, out_data, (PF_SmartRenderExtra*)extra, false);
 				break;
 
-			//// 很抱歉，实现GPU确实太麻烦了，所以没有了。。。
-			// case PF_Cmd_GPU_DEVICE_SETUP:
-			// 	err = GPUDeviceSetup(in_data, out_data, (PF_GPUDeviceSetupExtra *)extra);
-			// 	break;
-			// case PF_Cmd_GPU_DEVICE_SETDOWN:
-			// 	err = GPUDeviceSetdown(in_data, out_data, (PF_GPUDeviceSetdownExtra *)extra);
-			// 	break;
-			// case PF_Cmd_SMART_RENDER_GPU:
-			// 	err = SmartRender(in_data, out_data, (PF_SmartRenderExtra*)extra, true);
-			// 	break;
 		}
 	}
 	catch(PF_Err &thrown_err){
