@@ -152,46 +152,6 @@ enum {
 	RANDOM_DISK_ID
 };
 
-typedef struct GainInfo{
-	PF_FpLong	gainF;
-} GainInfo, *GainInfoP, **GainInfoH;
-
-typedef struct LayerInfo {
-	A_long idL;
-	PF_FloatMatrix matrix;
-};
-
-typedef struct LayerPack {
-	A_long     xfer;
-	PF_Rect    MaxRect;
-	std::vector<LayerInfo> pack;
-} LayerPack;
-
-typedef struct CheckLayer {
-	PF_ParamType 	LayerSource;
-	A_long 	 		storageId;
-	PF_FpLong		keyTime;
-} CheckLayer; // 需要签出的图层包
-
-typedef struct CombinedLayerInfo {
-	PF_ParamType 	LayerSource;
-	PF_FpLong		keyTime;
-	PF_FloatMatrix 	matrix;
-} CombinedLayerInfo;
-
-typedef struct CombinedLayerPack {
-	A_long     xfer;
-	PF_Rect    MaxRect;
-	std::vector<CombinedLayerInfo> pack;
-} CombinedLayerPack;
-
-typedef struct RectByPoints {
-	PF_Point topLeft;
-	PF_Point topRight;
-	PF_Point bottomLeft;
-	PF_Point bottomRight;
-};
-
 extern "C" {
 
 	DllExport

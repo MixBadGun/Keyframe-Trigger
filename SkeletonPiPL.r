@@ -49,7 +49,7 @@ resource 'PiPL' (16000) {
 		},
 		/* [10] */
 		AE_Effect_Global_OutFlags {
-		0x02000204 /* 4 */	/* 33554432 */
+		0x02000206 /* wide time, non-param vary, expand buffer, deep color */
 		},
 		AE_Effect_Global_OutFlags_2 {
 		0x08001400 /* 0x08001400 */

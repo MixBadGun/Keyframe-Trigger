@@ -21,19 +21,14 @@
 
 #include "KTrigger.h"
 #include <Smart_Utils.h>
-#include <list>
+#include <cstring>
+#include <map>
+#include <memory>
 #include "KTrigger_Func.cpp"
-#include "KTrigger_Strings.h"
-#include <string>
-// #include <AE_EffectGPUSuites.h>
-#include <AEFX_SuiteHandlerTemplate.h>
-// #include "KTrigger_GPU.h"
-// #include "KTrigger_GPU_Kernel.cu"
 
 #define	STR(_foo)	GetStringPtr(_foo, lang_tagZ)
 
-static AEGP_PluginID* Plugin_ID;
-static A_char lang_tagZ[PF_APP_LANG_TAG_SIZE - 1];
+static A_char lang_tagZ[PF_APP_LANG_TAG_SIZE];
 
 static PF_Err 
 About (	
@@ -62,9 +57,6 @@ GlobalSetup (
 {
 	AEGP_SuiteHandler	suites(in_data->pica_basicP);
 
-	// 检测 CPU 特性以启用最优 SIMD 指令集
-	DetectCPUFeatures();
-
 	suites.AppSuite6()->PF_AppGetLanguage(lang_tagZ);
 
 	out_data->my_version = PF_VERSION(	PLUGIN_MAJOR_VERSION, 
@@ -74,6 +66,7 @@ GlobalSetup (
 										PLUGIN_BUILD_VERSION);
 
 	out_data->out_flags |=	PF_OutFlag_NON_PARAM_VARY |
+							PF_OutFlag_WIDE_TIME_INPUT |
 							PF_OutFlag_DEEP_COLOR_AWARE |
 							PF_OutFlag_I_EXPAND_BUFFER;
 
@@ -325,51 +318,6 @@ ParamsSetup (
 	return err;
 }
 
-static void Angle2Matrix(PF_FpLong angle, A_long width, A_long height, PF_FpLong scale, PF_FloatMatrix* transform_matrix) {
-	PF_FpLong theta = angle * PF_PI / 180.0f;
-
-	(*transform_matrix).mat[0][0] = cos(theta) * scale;
-	(*transform_matrix).mat[0][1] = -sin(theta) * scale;
-
-	(*transform_matrix).mat[1][0] = sin(theta) * scale;
-	(*transform_matrix).mat[1][1] = cos(theta) * scale;
-
-	(*transform_matrix).mat[2][2] = 1;
-
-	(*transform_matrix).mat[2][0] = (double)width / 2;
-	(*transform_matrix).mat[2][1] = (double)height / 2;
-}
-
-static void Scale2Matrix(A_long width, A_long height, PF_FpLong scale, A_Boolean is_flip, PF_FloatMatrix* transform_matrix) {
-
-	if (is_flip) {
-		(*transform_matrix).mat[0][0] = -1 * scale;
-		(*transform_matrix).mat[2][0] = width * scale;
-	}
-	else {
-		(*transform_matrix).mat[0][0] = 1 * scale;
-	}
-	
-	(*transform_matrix).mat[1][1] = 1 * scale;
-
-	(*transform_matrix).mat[2][2] = 1;
-	//(*transform_matrix).mat[2][1] = height;
-}
-
-static void Translate2Matrix(PF_FpLong x_offset, PF_FpLong y_offset, PF_FloatMatrix* transform_matrix) {
-
-	(*transform_matrix).mat[0][0] = 1;
-
-	(*transform_matrix).mat[1][1] = 1;
-
-	(*transform_matrix).mat[2][2] = 1;
-	(*transform_matrix).mat[2][0] = x_offset;
-	(*transform_matrix).mat[2][1] = y_offset;
-}
-
-
-
-
 typedef struct {
 	A_u_long	index;
 	A_u_long	mode;
@@ -402,790 +350,413 @@ XferTable XferModes[21] = {
 
 int GetXferMode(int strNum)
 {
-	return XferModes[strNum - 1].mode;
+	return strNum >= 1 && strNum <= 21 ? XferModes[strNum - 1].mode : PF_Xfer_IN_FRONT;
 }
 
-// 计算 LayerPack 信息
-static PF_Err
-CalcLayerPack(
-	PF_InData* in_data,
-	PF_OutData* out_data,
-	PF_Rect in_rect,
-	PF_Rect *MaxPossibleArea,
-	AEGP_SuiteHandler &suites,
-	LayerPack* layerPack,
-	std::vector<CheckLayer> *checkLayers,
-	bool needCheckIn = false
-){
+// Each source is checked out once per SmartFX render. Draw order is independent
+// of source order: even non-adjacent clones can use the same pixels.
+struct Source {
+	A_long layer, time;
+	size_t lastDraw;
+	PF_Rect request, bounds;
+};
+
+struct Draw {
+	size_t source;
+	PF_FloatMatrix matrix;
+};
+
+struct LayerPack {
+	A_long xfer;
+	std::vector<Source> sources;
+	std::vector<Draw> draws;
+};
+
+struct Trigger {
+	A_long index, time;
+	std::int64_t first, end;
+};
+
+// Copy the value before checkin. Failed checkouts never have a matching checkin.
+class Samples {
+	PF_InData* in;
+	template<class F>
+	void read(A_long index, A_long time, F copy)
+	{
+		if (err) return;
+		PF_ParamDef p{};
+		err = PF_CHECKOUT_PARAM(in, index, time, in->time_step, in->time_scale, &p);
+		if (err) return;
+		copy(p);
+		err = PF_CHECKIN_PARAM(in, &p);
+	}
+public:
 	PF_Err err = PF_Err_NONE;
+	explicit Samples(PF_InData* data) : in(data) {}
 
-	// 获取当前时间
-	const A_long ctime = in_data->current_time;
-
-	// 签出不变的参数（在循环外签出一次，提高性能）
-	PF_ParamDef isflipDef, isfrozenDef, maxdurDef, offsetcountDef, isconDef,
-		returnDef, return2Def, rotatescaleDef, xferDef, anchorDef, countDef, maxcountDef;
-	AEFX_CLR_STRUCT(isflipDef);
-	AEFX_CLR_STRUCT(isfrozenDef);
-	AEFX_CLR_STRUCT(maxdurDef);
-	AEFX_CLR_STRUCT(offsetcountDef);
-	AEFX_CLR_STRUCT(returnDef);
-	AEFX_CLR_STRUCT(return2Def);
-	AEFX_CLR_STRUCT(rotatescaleDef);
-	AEFX_CLR_STRUCT(xferDef);
-	AEFX_CLR_STRUCT(anchorDef);
-	AEFX_CLR_STRUCT(countDef);
-	AEFX_CLR_STRUCT(maxcountDef);
-	
-	ERR(PF_CHECKOUT_PARAM(in_data, IS_FLIP_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &isflipDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, IS_FROZEN_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &isfrozenDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, MAX_DUR_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &maxdurDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, OFFSET_COUNT_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &offsetcountDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, IS_CONTROL_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &isconDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, RETURN_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &returnDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, RETURN2_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &return2Def));
-	ERR(PF_CHECKOUT_PARAM(in_data, ROTATE_SCALE_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &rotatescaleDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, XFER_MODE_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &xferDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, ANCHOR_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &anchorDef));
-	ERR(PF_CHECKOUT_PARAM(in_data, MAX_COUNT_DISK_ID, ctime, in_data->time_step, in_data->time_scale, &maxcountDef));
-
-	// 缓存参数值，避免重复访问
-	const PF_FpLong anchor_x = FIX_2_FLOAT(anchorDef.u.td.x_value);
-	const PF_FpLong anchor_y = FIX_2_FLOAT(anchorDef.u.td.y_value);
-	const A_long xfer_mode = xferDef.u.pd.value;
-	const A_Boolean is_flip = isflipDef.u.bd.value;
-	const A_Boolean is_frozen = isfrozenDef.u.bd.value;
-	const PF_FpLong max_dur = maxdurDef.u.fs_d.value;
-	const A_long offset_count = offsetcountDef.u.fs_d.value;
-	const A_Boolean is_control = isconDef.u.bd.value;
-	const A_Boolean is_return = returnDef.u.bd.value;
-	const A_Boolean is_return2 = return2Def.u.bd.value;
-	const PF_FpLong rotate_scale = rotatescaleDef.u.fs_d.value / 100;
-	const A_long max_count = maxcountDef.u.fs_d.value;
-
-	layerPack->xfer = xfer_mode;
-
-	A_long keyframes = 0;
-	ERR(suites.ParamUtilsSuite3()->PF_GetKeyframeCount(in_data->effect_ref,
-		SKELETON_GAIN,
-		&keyframes));
-
-	// 找到当前时间对应的最大累积量（即离当前时间最近的关键帧的 real_index 对应值）
-	A_long max_real_index = -1;
-	for (int i = 0;i < keyframes;i++) {
-		A_long key_time = 0;
-		A_u_long key_time_scale = 0;
-		ERR(suites.ParamUtilsSuite3()->PF_KeyIndexToTime(
-			in_data->effect_ref,
-			SKELETON_GAIN,
-			i,
-			&key_time,
-			&key_time_scale));
-		if (ctime < key_time) {
-			break;
-		}
-		if (ctime - key_time > in_data->total_time) {
-			continue;
-		}
-
-		ERR(PF_CHECKOUT_PARAM(
-			in_data,
-			COUNT_DISK_ID,
-			key_time,
-			in_data->time_step,
-			in_data->time_scale,
-			&countDef));
-		const A_long count = countDef.u.fs_d.value;
-		max_real_index += count;
-		if(needCheckIn){
-			ERR(PF_CHECKIN_PARAM(in_data, &countDef));
-		}
+	PF_FpLong slider(A_long index, A_long time)
+	{
+		PF_FpLong value = 0;
+		read(index, time, [&](const PF_ParamDef& p) { value = p.u.fs_d.value; });
+		return value;
 	}
 
-
-	A_long storage_num = 0;
-	A_long real_index = -1; // 真实累计量
-	for (int i = 0;i < keyframes;i++) {
-		A_long key_time = 0;
-		A_u_long key_time_scale = 0;
-		ERR(suites.ParamUtilsSuite3()->PF_KeyIndexToTime(
-			in_data->effect_ref,
-			SKELETON_GAIN,
-			i,
-			&key_time,
-			&key_time_scale));
-		if (ctime < key_time) {
-			break;
-		}
-		if (ctime - key_time > in_data->total_time) {
-			continue;
-		}
-
-		ERR(PF_CHECKOUT_PARAM(
-			in_data,
-			COUNT_DISK_ID,
-			key_time,
-			in_data->time_step,
-			in_data->time_scale,
-			&countDef));
-		const A_long count = countDef.u.fs_d.value;
-		if(needCheckIn){
-			ERR(PF_CHECKIN_PARAM(in_data, &countDef));
-		}
-		for(int iy = 0; iy < count; iy++){
-			real_index++;
-			// 如果在最大累积量之外，就不进行处理
-			if (max_real_index - maxcountDef.u.fs_d.value >= real_index) {
-				continue;
-			}
-			// 如果当前时间大于缓存值，就直接进入下一层
-			if (key_time_scale != 0) {
-				const PF_FpLong time = (ctime - key_time) / (double)key_time_scale;
-				const PF_FpLong max_cache = maxdurDef.u.fs_d.value;
-				if (time > max_cache) {
-					continue;
-				}
-			}
-
-			storage_num++;
-			LayerInfo storageInfo;
-			AEFX_CLR_STRUCT(storageInfo);
-			storageInfo.idL = storage_num;
-
-			PF_FloatMatrix matrix = { {
-				{1,0,0},
-				{0,1,0},
-				{0,0,1}
-				} 
-			};
-
-			ApplyTranslateMatrix(anchor_x, anchor_y, &matrix);
-
-			// 签出起始时间参数
-			PF_ParamDef startTimeDef;
-			AEFX_CLR_STRUCT(startTimeDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				START_TIME_DISK_ID,
-				key_time,
-				in_data->time_step,
-				in_data->time_scale,
-				&startTimeDef));
-			A_long const start_key_time = startTimeDef.u.fs_d.value * key_time_scale;
-			if(needCheckIn){
-				ERR(PF_CHECKIN_PARAM(in_data, &startTimeDef));
-			}
-			PF_ParamDef playrateDef;
-			AEFX_CLR_STRUCT(playrateDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				PLAYRATE_DISK_ID,
-				key_time,
-				in_data->time_step,
-				in_data->time_scale,
-				&playrateDef));
-			PF_FpLong const playrate = playrateDef.u.fs_d.value;
-			if(needCheckIn){
-				ERR(PF_CHECKIN_PARAM(in_data, &playrateDef));
-			}
-			PF_FpLong const pull_frame_time = (ctime - key_time) * playrate + start_key_time;
-			if (pull_frame_time < 0) {
-				continue;
-			}
-
-			bool is_now = true;
-			PF_ParamDef imageDef;
-			AEFX_CLR_STRUCT(imageDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				SECOND_LAYER_DISK_ID,
-				pull_frame_time,
-				in_data->time_step,
-				in_data->time_scale,
-				&imageDef));
-			if (imageDef.u.ld.data) {
-				if (i + 1 < keyframes) {
-					A_long next_key_time = 0;
-					A_u_long next_key_time_scale = 0;
-					ERR(suites.ParamUtilsSuite3()->PF_KeyIndexToTime(
-						in_data->effect_ref,
-						SKELETON_GAIN,
-						i + 1,
-						&next_key_time,
-						&next_key_time_scale));
-					if (ctime >= next_key_time) {
-						is_now = false;
-					}
-				}
-			}
-			if(needCheckIn){
-				ERR(PF_CHECKIN_PARAM(in_data, &imageDef));
-			}
-
-			if (is_now) {
-				// 暂时先不签出，只存入 layerInfos 中
-				checkLayers->push_back(CheckLayer{
-					PF_Param_LAYER,
-					storage_num,
-					pull_frame_time
-					});
-			} else {
-				checkLayers->push_back(CheckLayer{
-					SECOND_LAYER_DISK_ID,
-					storage_num,
-					pull_frame_time
-					});
-			}
-
-			A_Boolean is_flip = false;
-			if (isflipDef.u.bd.value && real_index % 2 == 1) {
-				is_flip = true;
-			}
-			PF_FpLong scale_size = 1;
-			if (isfrozenDef.u.bd.value) {
-				PF_ParamDef currentDef;
-				AEFX_CLR_STRUCT(currentDef);
-				ERR(PF_CHECKOUT_PARAM(
-					in_data,
-					SCALE_SIZE_DISK_ID,
-					key_time,
-					in_data->time_step,
-					in_data->time_scale,
-					&currentDef));
-				scale_size = currentDef.u.fs_d.value / 100;
-				if(needCheckIn){
-					ERR(PF_CHECKIN_PARAM(in_data, &currentDef));
-				}
-			}
-			else {
-				PF_ParamDef currentDef;
-				AEFX_CLR_STRUCT(currentDef);
-				ERR(PF_CHECKOUT_PARAM(
-					in_data,
-					SCALE_SIZE_DISK_ID,
-					ctime,
-					in_data->time_step,
-					in_data->time_scale,
-					&currentDef));
-				scale_size = currentDef.u.fs_d.value / 100;
-				if(needCheckIn){
-					ERR(PF_CHECKIN_PARAM(in_data, &currentDef));
-				}
-			}
-			ApplyScaleMatrix(
-				scale_size,
-				is_flip,
-				&matrix);
-			// else {
-			//	ERR(PF_COPY(&imageDef.u.ld, &cworld, NULL, NULL));
-			// }
-			PF_FpLong state = 0;
-			const A_long offset_count = offsetcountDef.u.fs_d.value;
-			if (isconDef.u.bd.value) {
-				PF_ParamDef ckey;
-				AEFX_CLR_STRUCT(ckey);
-				ERR(suites.ParamUtilsSuite3()->PF_CheckoutKeyframe(in_data->effect_ref,
-					SKELETON_GAIN,
-					i,
-					NULL,
-					NULL,
-					&ckey));
-				state = ckey.u.fs_d.value;
-				ERR(suites.ParamUtilsSuite3()->PF_CheckinKeyframe(
-					in_data->effect_ref,
-					&ckey));
-			}
-			else {
-				if (offset_count > 0) {
-					if (returnDef.u.bd.value) {
-						if (return2Def.u.bd.value) {
-							const int mid = real_index % (offset_count * 2 - 2);
-							if (mid < offset_count) {
-								state = mid;
-							}
-							else {
-								state = 2 * offset_count - 2 - mid;
-							}
-						}
-						else {
-							const int mid = real_index % (offset_count * 2);
-							if (mid < offset_count) {
-								state = mid;
-							}
-							else {
-								state = 2 * offset_count - mid - 1;
-							}
-						}
-					}
-					else {
-						state = real_index % offset_count;
-					}
-				}
-				else {
-					state = real_index;
-				}
-
-			}
-
-			A_long check_time = ctime;
-			if (isfrozenDef.u.bd.value) {
-				check_time = key_time;
-			}
-			//// 接下来进行矩阵的变换，顺序是缩放 -> 旋转 -> 位移
-			//// 累积缩放部分
-			PF_FpLong single_scale_size = 1;
-			PF_ParamDef currentDef;
-			AEFX_CLR_STRUCT(currentDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				SINGLE_SCALE_DISK_ID,
-				check_time,
-				in_data->time_step,
-				in_data->time_scale,
-				&currentDef));
-			single_scale_size = currentDef.u.fs_d.value / 100;
-			if(needCheckIn){
-				ERR(PF_CHECKIN_PARAM(in_data, &currentDef));
-			}
-			ApplyScaleMatrix(pow(single_scale_size, state), false, &matrix);
-			//// 旋转部分
-			PF_FpLong angle = 0;
-			AEFX_CLR_STRUCT(currentDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				ROTATE_DISK_ID,
-				check_time,
-				in_data->time_step,
-				in_data->time_scale,
-				&currentDef));
-			angle = FIX_2_FLOAT(currentDef.u.ad.value) * state;
-			if(needCheckIn){
-				ERR(PF_CHECKIN_PARAM(in_data, &currentDef));
-			}
-			ApplyAngleMatrix(angle, &matrix);
-			// 旋转缩放
-			ApplyScaleMatrix(rotatescaleDef.u.fs_d.value / 100, false, &matrix);
-			//// 位移部分
-			PF_FpLong x_offset = 0;
-			PF_FpLong y_offset = 0;
-			AEFX_CLR_STRUCT(currentDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				OFFSET_DISK_ID,
-				check_time,
-				in_data->time_step,
-				in_data->time_scale,
-				&currentDef));
-			x_offset = FIX_2_FLOAT(currentDef.u.td.x_value) * state;
-			y_offset = FIX_2_FLOAT(currentDef.u.td.y_value) * state;
-			if(needCheckIn){
-				ERR(PF_CHECKIN_PARAM(in_data, &currentDef));
-			}
-			ApplyTranslateMatrix(x_offset, y_offset, &matrix);
-			// 移回去
-			ApplyTranslateMatrix(-anchor_x, -anchor_y, &matrix);
-
-			storageInfo.matrix = matrix;
-
-			RectByPoints rectPoints; // 记录该层的四个顶点位置
-			PF_Rect max_rect;
-			AEFX_CLR_STRUCT(rectPoints);
-			AEFX_CLR_STRUCT(max_rect);
-			SetRectIntoRectByPoints(&in_rect, rectPoints);
-			MultiMatrixForRectByPoints(&matrix, rectPoints);
-			GetMaxRectWithRectByPoints(rectPoints, &max_rect);
-			UnionLRect(&max_rect, MaxPossibleArea);
-
-			layerPack->pack.push_back(storageInfo);
-		}
+	bool flag(A_long index)
+	{
+		bool value = false;
+		read(index, in->current_time, [&](const PF_ParamDef& p) { value = p.u.bd.value != 0; });
+		return value;
 	}
-	
-	if (needCheckIn) {
-		ERR(PF_CHECKIN_PARAM(in_data, &isflipDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &isfrozenDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &maxdurDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &offsetcountDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &isconDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &returnDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &return2Def));
-		ERR(PF_CHECKIN_PARAM(in_data, &rotatescaleDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &xferDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &anchorDef));
-		ERR(PF_CHECKIN_PARAM(in_data, &maxcountDef));	
-	}
-	return err;
-}
 
-static PF_Err
-FrameSetup(
-	PF_InData* in_data,
-	PF_OutData* out_data,
-	PF_ParamDef* params[],
-	PF_LayerDef* output
-)
+	void point(A_long index, A_long time, PF_FpLong& x, PF_FpLong& y)
+	{
+		read(index, time, [&](const PF_ParamDef& p) {
+			x = FIX_2_FLOAT(p.u.td.x_value);
+			y = FIX_2_FLOAT(p.u.td.y_value);
+		});
+	}
+
+	A_long blendMode()
+	{
+		A_long mode = 0;
+		read(XFER_MODE_DISK, in->current_time, [&](const PF_ParamDef& p) { mode = p.u.pd.value; });
+		return mode;
+	}
+
+	Transform transform(A_long time)
+	{
+		Transform tr{};
+		tr.scale = slider(SCALE_SIZE_DISK, time) / 100;
+		tr.singleScale = slider(SINGLE_SCALE_DISK, time) / 100;
+		read(ROTATE_DISK, time, [&](const PF_ParamDef& p) { tr.angle = FIX_2_FLOAT(p.u.ad.value); });
+		point(OFFSET_DISK, time, tr.dx, tr.dy);
+		return tr;
+	}
+
+	bool hasSecondLayer(A_long time)
+	{
+		bool present = false;
+		read(SECOND_LAYER_DISK, time, [&](const PF_ParamDef& p) { present = p.u.ld.data != nullptr; });
+		return present;
+	}
+};
+
+static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack& plan,
+	PF_PreRenderExtra* smart = nullptr)
 {
-	PF_Err err = PF_Err_NONE;
+	const A_long now = in->current_time;
+	Samples sample(in);
+	const bool flip = sample.flag(IS_FLIP_DISK);
+	const bool frozen = sample.flag(IS_FROZEN_DISK);
+	const bool control = sample.flag(IS_CONTROL_DISK);
+	const bool reverse = sample.flag(RETURN_DISK);
+	const bool skipEnds = sample.flag(RETURN2_DISK);
+	const PF_FpLong duration = sample.slider(SKELETON_MAX_DUR, now);
+	const A_long sequence = static_cast<A_long>(sample.slider(OFFSET_COUNT_DISK, now));
+	const PF_FpLong rotateScale = sample.slider(ROTATE_SCALE_DISK, now) / 100;
+	// The previous comparison kept ceil(limit) clones for fractional limits.
+	const auto limit = static_cast<std::int64_t>(std::ceil(sample.slider(MAX_COUNT_DISK, now)));
+	PF_FpLong anchorX = 0, anchorY = 0;
+	sample.point(ANCHOR_DISK, now, anchorX, anchorY);
+	plan.xfer = sample.blendMode();
+	if (sample.err || limit <= 0) return sample.err;
+
+	auto* keys = suites.ParamUtilsSuite3();
+	A_long count = 0;
+	PF_Err err = keys->PF_GetKeyframeCount(in->effect_ref, SKELETON_GAIN, &count);
+	if (err) return err;
+
+	// Expired batches still advance flip parity and the sequence position.
+	std::vector<Trigger> triggers;
+	std::int64_t total = 0;
+	A_long latest = -1;
+	for (A_long i = 0; i < count; ++i) {
+		A_long tick = 0;
+		A_u_long scale = 0;
+		err = keys->PF_KeyIndexToTime(in->effect_ref, SKELETON_GAIN, i, &tick, &scale);
+		if (err) return err;
+		if (!scale || !in->time_scale) return PF_Err_BAD_CALLBACK_PARAM;
+		const std::int64_t numerator = static_cast<std::int64_t>(tick) * in->time_scale;
+		if (numerator > static_cast<std::int64_t>(now) * scale) break;
+		latest = i;
+		const auto time = scale == in->time_scale ? tick : std::llround(static_cast<double>(numerator) / scale);
+		const auto age = now - time;
+		if (age > in->total_time || time < (std::numeric_limits<A_long>::min)()) continue;
+		const A_long key = static_cast<A_long>(time);
+		const A_long copies = static_cast<A_long>(sample.slider(COUNT_DISK, key));
+		if (sample.err) return sample.err;
+		if (copies <= 0) continue;
+		if (static_cast<double>(age) / in->time_scale <= duration) {
+			triggers.push_back({i, key, total, total + copies});
+		}
+		total += copies;
+	}
+
+	const auto firstVisible = total - limit;
+	Transform tr{};
+	bool haveTransform = false;
+	std::map<std::pair<A_long, A_long>, size_t> sources;
+	std::map<A_long, bool> secondAt;
+	A_long probeId = 2;
+	for (const Trigger& key : triggers) {
+		if (key.end <= firstVisible) continue;
+		const PF_FpLong start = std::trunc(sample.slider(START_TIME_DISK, key.time) * in->time_scale);
+		const PF_FpLong rate = sample.slider(PLAYRATE_DISK, key.time);
+		if (sample.err) return sample.err;
+		const PF_FpLong pull = (static_cast<double>(now) - key.time) * rate + start;
+		if (!(pull >= 0 && pull <= (std::numeric_limits<A_long>::max)())) continue;
+		const A_long time = static_cast<A_long>(pull);
+
+		PF_FpLong value = 0;
+		if (control) {
+			PF_ParamDef p{};
+			err = keys->PF_CheckoutKeyframe(in->effect_ref, SKELETON_GAIN, key.index, nullptr, nullptr, &p);
+			if (err) return err;
+			value = p.u.fs_d.value;
+			err = keys->PF_CheckinKeyframe(in->effect_ref, &p);
+			if (err) return err;
+		}
+		if (frozen || !haveTransform) {
+			tr = sample.transform(frozen ? key.time : now);
+			if (sample.err) return sample.err;
+			haveTransform = true;
+		}
+
+		A_long layer = SKELETON_INPUT;
+		if (key.index != latest) {
+			auto entry = secondAt.emplace(time, false);
+			if (entry.second) {
+				if (smart) {
+					// An empty request queries layer metadata without rendering pixels.
+					PF_RenderRequest req = smart->input->output_request;
+					req.rect = {};
+					PF_CheckoutResult result{};
+					err = smart->cb->checkout_layer(in->effect_ref, SECOND_LAYER_DISK, probeId,
+						&req, time, in->time_step, in->time_scale, &result);
+					if (err) return err;
+					probeId += 2;
+					entry.first->second = result.ref_width > 0 && result.ref_height > 0;
+				} else {
+					entry.first->second = sample.hasSecondLayer(time);
+					if (sample.err) return sample.err;
+				}
+			}
+			if (entry.first->second) layer = SECOND_LAYER_DISK;
+		}
+
+		size_t source = plan.sources.size();
+		for (auto i = (std::max)(key.first, firstVisible); i < key.end; ++i) {
+			const PF_FpLong state = control ? value : SequenceState(i, sequence, reverse, skipEnds);
+			const auto matrix = CloneMatrix(tr, state, flip && (i % 2), rotateScale, anchorX, anchorY);
+			PF_Rect region{};
+			if (!SourceRegion(matrix, smart ? smart->input->output_request.rect : PF_Rect{}, region)) continue;
+			if (source == plan.sources.size()) {
+				auto entry = sources.emplace(std::make_pair(layer, time), source);
+				if (entry.second) plan.sources.push_back({layer, time, 0, {}, {}});
+				source = entry.first->second;
+			}
+			auto& src = plan.sources[source];
+			UnionLRect(&region, &src.request);
+			src.lastDraw = plan.draws.size();
+			plan.draws.push_back({source, matrix});
+		}
+	}
+	return PF_Err_NONE;
+}
+
+static PF_Err FrameSetup(PF_InData* in_data, PF_OutData* out_data,
+	PF_ParamDef* params[], PF_LayerDef*)
+{
 	AEGP_SuiteHandler suites(in_data->pica_basicP);
+	std::unique_ptr<LayerPack> plan(new LayerPack{});
+	PF_Err err = CalcLayerPack(in_data, suites, *plan);
+	if (err) return err;
 
-	PF_Handle	infoH = suites.HandleSuite1()->host_new_handle(sizeof(CombinedLayerPack));
-
-	if (infoH) {
-
-		CombinedLayerPack* infoP = reinterpret_cast<CombinedLayerPack*>(suites.HandleSuite1()->host_lock_handle(infoH));
-
-		AEFX_CLR_STRUCT(*infoP);
-
-		if (infoP) {
-			out_data->frame_data = infoH;
-			if (!err) {
-				if (!err) {
-					PF_Rect MaxPossibleArea = {0,0,0,0}; // 记录最大区域，该区域在后续处理时，如果有偏移则会扩大 
-					std::vector<CheckLayer> checkLayers;
-					//// 计算 LayerPack 信息
-	
-					// 初始化 LayerPack
-					LayerPack layerPack{
-						0,
-						{0,0,0,0},
-						std::vector<LayerInfo>{}
-					};
-					AEFX_CLR_STRUCT(layerPack);
-
-					PF_FpLong downSampleScaleX = static_cast<PF_FpLong>(in_data->downsample_x.num) / in_data->downsample_x.den;
-					PF_FpLong downSampleScaleY = static_cast<PF_FpLong>(in_data->downsample_y.num) / in_data->downsample_y.den;
-
-					PF_Rect in_rect = {0, 0,
-						static_cast<A_long>(in_data->width * downSampleScaleX),
-						static_cast<A_long>(in_data->height * downSampleScaleY)
-					};
-
-					ERR(CalcLayerPack(
-						in_data,
-						out_data,
-						in_rect,
-						&MaxPossibleArea,
-						suites,
-						&layerPack,
-						&checkLayers,
-						true
-					));
-					
-					// 将 layerInfo 的值先改为 combinedLayerInfo，再存入 infoP 中
-					for(const LayerInfo& layer : layerPack.pack){
-						for(const CheckLayer& checkLayer : checkLayers){
-							if(layer.idL == checkLayer.storageId){
-								CombinedLayerInfo combinedLayerInfo;
-								AEFX_CLR_STRUCT(combinedLayerInfo);
-								combinedLayerInfo.matrix = layer.matrix;
-								combinedLayerInfo.keyTime = checkLayer.keyTime;
-								combinedLayerInfo.LayerSource = checkLayer.LayerSource;
-								infoP->pack.push_back(combinedLayerInfo);
-								break;
-							}
-						}
-					}
-
-					PF_LayerDef *input_layer = &params[SKELETON_INPUT]->u.ld;
-					UnionLRect(&input_layer->extent_hint, &MaxPossibleArea);
-					infoP->MaxRect = MaxPossibleArea;
-					infoP->xfer = layerPack.xfer;
-
-					// PF_FpLong downSampleScaleX = static_cast<PF_FpLong>(in_data->downsample_x.num) / in_data->downsample_x.den;
-					// PF_FpLong downSampleScaleY = static_cast<PF_FpLong>(in_data->downsample_y.num) / in_data->downsample_y.den;
-
-					out_data->width = static_cast<A_long>((MaxPossibleArea.right - MaxPossibleArea.left));
-					out_data->height = static_cast<A_long>((MaxPossibleArea.bottom - MaxPossibleArea.top));
-					if(MaxPossibleArea.left < 0){
-						out_data->origin.h = -MaxPossibleArea.left;
-					}
-					if(MaxPossibleArea.top < 0){
-						out_data->origin.v = -MaxPossibleArea.top;
-					}
-				}
-			}
-
-			suites.HandleSuite1()->host_unlock_handle(infoH);
-		}
-		else {
-			err = PF_Err_OUT_OF_MEMORY;
-		}
+	const PF_Rect input = {0, 0,
+		static_cast<A_long>(std::ceil(double(in_data->width) * in_data->downsample_x.num / in_data->downsample_x.den)),
+		static_cast<A_long>(std::ceil(double(in_data->height) * in_data->downsample_y.num / in_data->downsample_y.den))};
+	PF_Rect area = params[SKELETON_INPUT]->u.ld.extent_hint;
+	for (const auto& draw : plan->draws) {
+		PF_Rect bounds = MapRect(input, draw.matrix);
+		UnionLRect(&bounds, &area);
 	}
-	else {
-		err = PF_Err_OUT_OF_MEMORY;
+	out_data->origin.h = area.left < 0 ? -area.left : 0;
+	out_data->origin.v = area.top < 0 ? -area.top : 0;
+	out_data->width = area.right + out_data->origin.h;
+	out_data->height = area.bottom + out_data->origin.v;
+
+	// Store only a pointer in the movable host handle, never a live std::vector.
+	auto* handles = suites.HandleSuite1();
+	PF_Handle handle = handles->host_new_handle(sizeof(LayerPack*));
+	if (!handle) return PF_Err_OUT_OF_MEMORY;
+	auto** slot = static_cast<LayerPack**>(handles->host_lock_handle(handle));
+	if (!slot) {
+		handles->host_dispose_handle(handle);
+		return PF_Err_OUT_OF_MEMORY;
 	}
-	return err;
+	*slot = plan.release();
+	handles->host_unlock_handle(handle);
+	out_data->frame_data = handle;
+	return PF_Err_NONE;
 }
 
-static PF_Err 
-Render(
-	PF_InData* in_data,
-	PF_OutData* out_data,
-	PF_ParamDef* params[],
-	PF_LayerDef* output)
+static PF_Err FrameSetdown(PF_InData* in_data, PF_OutData* out_data)
 {
-	PF_Err				err = PF_Err_NONE;
-	AEGP_SuiteHandler	suites(in_data->pica_basicP);
-
-	PF_Boolean			deepB = PF_WORLD_IS_DEEP(output);
-	PF_NewWorldFlags	flags = PF_NewWorldFlag_CLEAR_PIXELS;
-	if (deepB) {
-		flags |= PF_NewWorldFlag_DEEP_PIXELS;
+	// AE locks frame_data for the frame selectors.
+	if (in_data->frame_data) {
+		AEGP_SuiteHandler suites(in_data->pica_basicP);
+		if (*in_data->frame_data) delete *reinterpret_cast<LayerPack**>(*in_data->frame_data);
+		suites.HandleSuite1()->host_dispose_handle(in_data->frame_data);
+		out_data->frame_data = nullptr;
 	}
-
-	CombinedLayerPack* infoP = reinterpret_cast<CombinedLayerPack*>(suites.HandleSuite1()->host_lock_handle(reinterpret_cast<PF_Handle>(out_data->frame_data)));
-
-	// 由于最左上角原点位置改变了，Rect 也需要相应改变
-	A_long offset_left = -in_data->output_origin_x;
-    A_long offset_top = -in_data->output_origin_y;
-	if(infoP->MaxRect.left < 0){
-		infoP->MaxRect.right += -infoP->MaxRect.left;
-		infoP->MaxRect.left += -infoP->MaxRect.left;
-	}
-	if(infoP->MaxRect.top < 0){
-		infoP->MaxRect.bottom += -infoP->MaxRect.top;
-		infoP->MaxRect.top += -infoP->MaxRect.top;
-	}
-
-	const PF_Pixel transparent_black = { 0, 0, 0, 0 };
-	ERR(PF_FILL(&transparent_black, &infoP->MaxRect, output));
-	PF_CompositeMode composite_mode;
-	AEFX_CLR_STRUCT(composite_mode);
-	composite_mode.opacity = 255;
-	composite_mode.xfer = GetXferMode(params[XFER_MODE_DISK_ID]->u.pd.value);
-
-	if (infoP) {
-		for (CombinedLayerInfo& layer : infoP->pack) {
-			PF_ParamDef layerDef;
-			AEFX_CLR_STRUCT(layerDef);
-			ERR(PF_CHECKOUT_PARAM(
-				in_data,
-				layer.LayerSource,
-				layer.keyTime,
-				in_data->time_step,
-				in_data->time_scale,
-				&layerDef));
-
-			// 由于最左上角原点位置改变了，matrix 也需要相应改变
-			layer.matrix.mat[2][0] += static_cast<PF_FpLong>(-offset_left);
-			layer.matrix.mat[2][1] += static_cast<PF_FpLong>(-offset_top);
-			ERR(in_data->utils->transform_world(
-					in_data->effect_ref,
-					in_data->quality,
-					in_data->in_flags,
-					in_data->field,
-					&layerDef.u.ld,
-					&composite_mode,
-					NULL,
-					&layer.matrix,
-					1,
-					true,
-					&infoP->MaxRect,
-					output));
-			ERR(PF_CHECKIN_PARAM(in_data, &layerDef));
-		}
-
-		suites.HandleSuite1()->host_unlock_handle(reinterpret_cast<PF_Handle>(out_data->frame_data));
-	}
-	else {
-		err = PF_Err_OUT_OF_MEMORY;
-	}
-
-	return err;
+	return PF_Err_NONE;
 }
 
-// SmartRender 预处理
-
-static PF_Err
-PreRender(
-	PF_InData* in_data,
-	PF_OutData* out_data,
-	PF_PreRenderExtra* extra)
+static PF_Err ClearOutput(PF_EffectWorld* output, A_long depth)
 {
-	extra->output->flags |= PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS;
-
-	PF_Err err = PF_Err_NONE;
-	PF_RenderRequest req = extra->input->output_request;
-	PF_CheckoutResult in_result;
-
-	AEGP_SuiteHandler suites(in_data->pica_basicP);
-
-	PF_Handle	infoH = suites.HandleSuite1()->host_new_handle(sizeof(LayerPack));
-
-	if (infoH) {
-
-		LayerPack* infoP = reinterpret_cast<LayerPack*>(suites.HandleSuite1()->host_lock_handle(infoH));
-
-		AEFX_CLR_STRUCT(*infoP);
-
-		if (infoP) {
-			extra->output->pre_render_data = infoH;
-
-			if (!err) {
-				req.preserve_rgb_of_zero_alpha = TRUE;	//	Hey, we care about zero alpha
-				req.field = PF_Field_FRAME;				//	We want checkout_layer to provide a complete frame for sampling
-
-				ERR(extra->cb->checkout_layer(in_data->effect_ref,
-					SKELETON_INPUT,
-					SKELETON_INPUT,
-					&req,
-					in_data->current_time,
-					in_data->time_step,
-					in_data->time_scale,
-					&in_result));
-
-				if (!err) {
-					PF_Rect MaxPossibleArea = in_result.result_rect; // 记录最大区域，该区域在后续处理时，如果有偏移则会扩大 
-					std::vector<CheckLayer> checkLayers;
-					//// 计算 LayerPack 信息
-	
-					// 初始化 LayerPack
-					LayerPack layerPack{
-						0,
-						{0,0,0,0},
-						std::vector<LayerInfo>{}
-					};
-					AEFX_CLR_STRUCT(layerPack);
-
-					PF_Rect in_rect = in_result.result_rect;
-
-					ERR(CalcLayerPack(
-						in_data,
-						out_data,
-						in_rect,
-						&MaxPossibleArea,
-						suites,
-						&layerPack,
-						&checkLayers
-					));
-					// 签出需要的 Layer
-					for (const CheckLayer &checkLayer : checkLayers) {
-						PF_CheckoutResult layer_result;
-						ERR(extra->cb->checkout_layer(
-							in_data->effect_ref,
-							checkLayer.LayerSource,
-							checkLayer.storageId,
-							&req,
-							checkLayer.keyTime,
-							in_data->time_step,
-							in_data->time_scale,
-							&layer_result));
-					}
-					infoP->pack = layerPack.pack;
-					infoP->xfer = layerPack.xfer;
-					infoP->MaxRect = MaxPossibleArea;
-					UnionLRect(&in_result.result_rect, &extra->output->result_rect);
-					UnionLRect(&MaxPossibleArea, &extra->output->result_rect);
-					UnionLRect(&in_result.max_result_rect, &extra->output->max_result_rect);
-					UnionLRect(&MaxPossibleArea, &extra->output->max_result_rect);
-				}
-			}
-
-			suites.HandleSuite1()->host_unlock_handle(infoH);
-		}
-		else {
-			err = PF_Err_OUT_OF_MEMORY;
-		}
+	if (!output || !output->data) return PF_Err_BAD_CALLBACK_PARAM;
+	const size_t bytes = depth == 32 ? sizeof(PF_PixelFloat) : depth == 16 ? sizeof(PF_Pixel16) : sizeof(PF_Pixel);
+	auto* row = reinterpret_cast<unsigned char*>(output->data);
+	for (A_long y = 0; y < output->height; ++y) {
+		std::memset(row, 0, output->width * bytes);
+		row += output->rowbytes;
 	}
-	else {
-		err = PF_Err_OUT_OF_MEMORY;
-	}
-	return err;
-
+	return PF_Err_NONE;
 }
 
-static PF_Err
-SmartRenderCPU(
-	PF_InData* in_data,
-	PF_OutData* out_data,
-	PF_SmartRenderExtra* extra
-)
+static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
+	const Draw& draw, A_long mode, bool smart)
 {
-	PF_Err				err = PF_Err_NONE,
-		err2 = PF_Err_NONE;
-
-	AEGP_SuiteHandler 	suites(in_data->pica_basicP);
-	PF_EffectWorld* input_worldP = NULL,
-		* output_worldP = NULL,
-		* middle_worldP = NULL;
-	PF_WorldSuite2* wsP = NULL;
-	PF_PixelFormat		format = PF_PixelFormat_INVALID;
-
-	LayerPack* infoP = reinterpret_cast<LayerPack*>(suites.HandleSuite1()->host_lock_handle(reinterpret_cast<PF_Handle>(extra->input->pre_render_data)));
-
-	if (infoP) {
-		ERR((extra->cb->checkout_layer_pixels(in_data->effect_ref, SKELETON_INPUT, &input_worldP)));
-
-		ERR(extra->cb->checkout_output(in_data->effect_ref, &output_worldP));
-
-		if (!err && output_worldP) {
-
-			// 如果 &infoP->MaxRect 存在负坐标，由于最左上角原点位置改变了，matrix 也需要相应改变
-			PF_FpLong offsetX, offsetY = 0;
-			if (infoP->MaxRect.left < 0) {
-				offsetX = -infoP->MaxRect.left;
-				infoP->MaxRect.right += -infoP->MaxRect.left;
-			}
-			if (infoP->MaxRect.top < 0) {
-				offsetY = -infoP->MaxRect.top;
-				infoP->MaxRect.bottom += -infoP->MaxRect.top;
-			}
-
-			const PF_Pixel transparent_black = { 0, 0, 0, 0 };
-			ERR(PF_FILL(&transparent_black, &infoP->MaxRect, output_worldP));
-			PF_CompositeMode composite_mode;
-			AEFX_CLR_STRUCT(composite_mode);
-			composite_mode.opacity = 255;
-			composite_mode.xfer = GetXferMode(infoP->xfer);
-
-			for (LayerInfo& layer : infoP->pack) {
-				ERR((extra->cb->checkout_layer_pixels(in_data->effect_ref, layer.idL, &middle_worldP)));
-
-				layer.matrix.mat[2][0] += offsetX;
-				layer.matrix.mat[2][1] += offsetY;
-
-				ERR(in_data->utils->transform_world(
-					in_data->effect_ref,
-					in_data->quality,
-					in_data->in_flags,
-					in_data->field,
-					middle_worldP,
-					&composite_mode,
-					NULL,
-					&layer.matrix,
-					1,
-					true,
-					&infoP->MaxRect,
-					output_worldP)
-				);
-			}
-		} else {
-			ERR(PF_COPY(input_worldP, output_worldP, NULL, NULL));
+	if (!src || !src->data) return PF_Err_NONE;
+	PF_FloatMatrix matrix = draw.matrix;
+	if (smart) {
+		// World coordinates are local to their respective tiles, not to max_result_rect.
+		for (int axis = 0; axis < 2; ++axis) {
+			matrix.mat[2][axis] += src->origin_x * matrix.mat[0][axis] + src->origin_y * matrix.mat[1][axis];
 		}
-		suites.HandleSuite1()->host_unlock_handle(reinterpret_cast<PF_Handle>(extra->input->pre_render_data));
+		matrix.mat[2][0] -= dst->origin_x;
+		matrix.mat[2][1] -= dst->origin_y;
 	} else {
-		err = PF_Err_BAD_CALLBACK_PARAM;
+		matrix.mat[2][0] += in->output_origin_x;
+		matrix.mat[2][1] += in->output_origin_y;
 	}
 
-	// ERR2(AEFX_ReleaseSuite(in_data,
-	//	out_data,
-	//	kPFWorldSuite,
-	//	kPFWorldSuiteVersion2,
-	//	"Couldn't release suite."));
+	PF_Rect rect = ClipRect(MapRect({0, 0, src->width, src->height}, matrix, 1),
+		{0, 0, dst->width, dst->height});
+	if (!HasArea(rect)) return PF_Err_NONE;
+	PF_CompositeMode blend{};
+	blend.xfer = GetXferMode(mode);
+	blend.opacity = 255;
+	blend.opacitySu = PF_MAX_CHAN16;
+	return in->utils->transform_world(in->effect_ref, in->quality, in->in_flags, in->field,
+		src, &blend, nullptr, &matrix, 1, true, &rect, dst);
+}
+
+static PF_Err Render(PF_InData* in_data, PF_OutData*, PF_ParamDef*[], PF_LayerDef* output)
+{
+	if (!in_data->frame_data || !*in_data->frame_data) return PF_Err_BAD_CALLBACK_PARAM;
+	const auto* plan = *reinterpret_cast<LayerPack**>(*in_data->frame_data);
+	if (!plan || !output) return PF_Err_BAD_CALLBACK_PARAM;
+	PF_Err err = ClearOutput(output, PF_WORLD_IS_DEEP(output) ? 16 : 8);
+	// Keep only one historical frame live on the legacy path.
+	for (size_t i = 0; !err && i < plan->draws.size();) {
+		const size_t index = plan->draws[i].source;
+		const auto& src = plan->sources[index];
+		PF_ParamDef p{};
+		err = PF_CHECKOUT_PARAM(in_data, src.layer, src.time, in_data->time_step, in_data->time_scale, &p);
+		if (err) break;
+		do {
+			err = Composite(in_data, &p.u.ld, output, plan->draws[i++], plan->xfer, false);
+		} while (!err && i < plan->draws.size() && plan->draws[i].source == index);
+		const PF_Err release = PF_CHECKIN_PARAM(in_data, &p);
+		if (!err) err = release;
+	}
 	return err;
 }
 
-static PF_Err 
-SmartRender(
-	PF_InData* in_data,
-	PF_OutData* out_data,
-	PF_SmartRenderExtra* extra,
-	bool use_gpu
-)
+static void DeletePlan(void* data)
 {
-	PF_Err				err = PF_Err_NONE,
-		err2 = PF_Err_NONE;
+	delete static_cast<LayerPack*>(data);
+}
 
-	ERR(SmartRenderCPU(in_data, out_data, extra));
+static A_long CheckoutId(size_t source)
+{
+	return 2 * static_cast<A_long>(source) + 1; // Even IDs are metadata probes.
+}
+
+static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extra)
+{
+	AEGP_SuiteHandler suites(in_data->pica_basicP);
+	std::unique_ptr<LayerPack> plan(new LayerPack{});
+	PF_Err err = CalcLayerPack(in_data, suites, *plan, extra);
+	if (err) return err;
+
+	PF_RenderRequest req = extra->input->output_request;
+	req.preserve_rgb_of_zero_alpha = true;
+	req.field = PF_Field_FRAME;
+	for (size_t i = 0; i < plan->sources.size(); ++i) {
+		auto& src = plan->sources[i];
+		req.rect = src.request;
+		PF_CheckoutResult result{};
+		err = extra->cb->checkout_layer(in_data->effect_ref, src.layer, CheckoutId(i),
+			&req, src.time, in_data->time_step, in_data->time_scale, &result);
+		if (err) return err;
+		src.bounds = result.max_result_rect;
+	}
+
+	// max_result_rect must stay invariant across different requests for this frame.
+	PF_Rect area{};
+	for (const auto& draw : plan->draws) {
+		PF_Rect bounds = MapRect(plan->sources[draw.source].bounds, draw.matrix);
+		UnionLRect(&bounds, &area);
+	}
+	extra->output->max_result_rect = area;
+	extra->output->result_rect = ClipRect(area, extra->input->output_request.rect);
+	extra->output->delete_pre_render_data_func = DeletePlan;
+	extra->output->pre_render_data = plan.release();
+	return PF_Err_NONE;
+}
+
+static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
+{
+	const auto* plan = static_cast<const LayerPack*>(extra->input->pre_render_data);
+	if (!plan) return PF_Err_BAD_CALLBACK_PARAM;
+	if (plan->draws.empty()) return PF_Err_NONE; // Empty result_rect.
+
+	struct Pixels {
+		PF_EffectWorld* world;
+		bool checkedOut;
+	};
+	std::vector<Pixels> pixels(plan->sources.size());
+	PF_EffectWorld* output = nullptr;
+	PF_Err err = PF_Err_NONE;
+	const auto ref = in_data->effect_ref;
+	for (size_t i = 0; !err && i < plan->draws.size(); ++i) {
+		const Draw& draw = plan->draws[i];
+		auto& p = pixels[draw.source];
+		if (!p.checkedOut) {
+			err = extra->cb->checkout_layer_pixels(ref, CheckoutId(draw.source), &p.world);
+			if (err) break;
+			p.checkedOut = true;
+		}
+		// AE requires at least one input checkout before checkout_output.
+		if (!output) {
+			err = extra->cb->checkout_output(ref, &output);
+			if (!err) err = ClearOutput(output, extra->input->bitdepth);
+			if (err) break;
+		}
+		err = Composite(in_data, p.world, output, draw, plan->xfer, true);
+		if (i == plan->sources[draw.source].lastDraw) {
+			const PF_Err release = extra->cb->checkin_layer_pixels(ref, CheckoutId(draw.source));
+			p.checkedOut = false;
+			if (!err) err = release;
+		}
+	}
+	if (err) {
+		for (size_t i = 0; i < pixels.size(); ++i) {
+			if (pixels[i].checkedOut) extra->cb->checkin_layer_pixels(ref, CheckoutId(i));
+		}
+	}
 	return err;
 }
 
@@ -1258,6 +829,10 @@ EffectMain(
 								);
 				break;
 
+			case PF_Cmd_FRAME_SETDOWN:
+				err = FrameSetdown(in_data, out_data);
+				break;
+
 			case PF_Cmd_RENDER:
 
 				err = Render(	in_data,
@@ -1270,10 +845,13 @@ EffectMain(
 				err = PreRender(in_data, out_data, (PF_PreRenderExtra*)extra);
 				break;
 			case PF_Cmd_SMART_RENDER:
-				err = SmartRender(in_data, out_data, (PF_SmartRenderExtra*)extra, false);
+				err = SmartRender(in_data, static_cast<PF_SmartRenderExtra*>(extra));
 				break;
 
 		}
+	}
+	catch (const std::bad_alloc&) {
+		err = PF_Err_OUT_OF_MEMORY;
 	}
 	catch(PF_Err &thrown_err){
 		err = thrown_err;

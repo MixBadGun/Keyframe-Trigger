@@ -1,0 +1,282 @@
+// Host callbacks for exercising the production code without installing the plug-in.
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <set>
+#include <vector>
+
+using A_long = int;
+using A_u_long = unsigned;
+using PF_Err = int;
+using PF_FpLong = double;
+using PF_Handle = void**;
+constexpr int PF_Err_NONE = 0, PF_Err_OUT_OF_MEMORY = 4, PF_Err_BAD_CALLBACK_PARAM = 516;
+constexpr int TRUE = 1, PF_Field_FRAME = 0, PF_MAX_CHAN16 = 32768;
+constexpr double PF_PI = 3.141592653589793;
+struct PF_FloatMatrix { double mat[3][3]; };
+struct PF_Rect { int left, top, right, bottom; };
+struct PF_Pixel { unsigned char data[4]; };
+struct PF_Pixel16 { unsigned short data[4]; };
+struct PF_PixelFloat { float data[4]; };
+struct PF_EffectWorld {
+    void* data;
+    int width, height, rowbytes, origin_x, origin_y;
+    PF_Rect extent_hint;
+};
+using PF_LayerDef = PF_EffectWorld;
+struct PF_ParamDef {
+    struct {
+        struct { double value; } fs_d;
+        struct { int value; } bd, pd, ad;
+        struct { int x_value, y_value; } td;
+        PF_LayerDef ld;
+    } u;
+};
+struct PF_CompositeMode { int xfer, opacity, opacitySu; };
+struct PF_RenderRequest { PF_Rect rect; int preserve_rgb_of_zero_alpha, field; };
+struct PF_CheckoutResult { PF_Rect max_result_rect; int ref_width, ref_height; };
+struct Request { PF_RenderRequest output_request; int bitdepth; void* pre_render_data; };
+struct Result { PF_Rect result_rect, max_result_rect; void (*delete_pre_render_data_func)(void*); void* pre_render_data; };
+struct Host;
+struct PF_PreRenderExtra { Request* input; Result* output; Host* cb; };
+struct PF_SmartRenderExtra { Request* input; Host* cb; };
+struct Ratio { int num = 1, den = 1; };
+struct PF_InData {
+    Host* utils;
+    int current_time = 30, time_step = 1, total_time = 20000;
+    unsigned time_scale = 30;
+    int effect_ref = 0, pica_basicP = 0, width = 64, height = 64;
+    int output_origin_x = 0, output_origin_y = 0, quality = 0, in_flags = 0, field = 0;
+    Ratio downsample_x, downsample_y;
+    PF_Handle frame_data = nullptr;
+};
+struct PF_OutData { PF_Handle frame_data; int width, height; struct { int h, v; } origin; };
+
+void UnionLRect(PF_Rect* a, PF_Rect* b) {
+    if (a->left >= a->right || a->top >= a->bottom) return;
+    if (b->left >= b->right || b->top >= b->bottom) { *b = *a; return; }
+    b->left = std::min(a->left, b->left); b->top = std::min(a->top, b->top);
+    b->right = std::max(a->right, b->right); b->bottom = std::max(a->bottom, b->bottom);
+}
+unsigned char buffer[64 * 64 * 16]{};
+struct Host {
+    std::vector<int> keys{0};
+    double copies = 1, limit = 100, rate = 1, start = 0;
+    bool second = false, frozen = false, flip = false, control = false, pingpong = false;
+    int sequence = 10, offset = 0, timeScale = 30, failParam = -1, failDraw = 0;
+    int reads = 0, checkins = 0, timeCalls = 0, controls = 0, pixelCalls = 0, handles = 0;
+    std::vector<int> transformTimes;
+    std::vector<PF_FloatMatrix> draws;
+    std::map<int, PF_Rect> requests;
+    std::set<int> live;
+    PF_EffectWorld world{buffer, 64, 64, 256, 0, 0, {0, 0, 64, 64}};
+    PF_EffectWorld output = world;
+    PF_Handle host_new_handle(size_t bytes) { ++handles; return new void*(::operator new(bytes)); }
+    void* host_lock_handle(PF_Handle h) { return *h; }
+    void host_unlock_handle(PF_Handle) {}
+    void host_dispose_handle(PF_Handle h) { --handles; ::operator delete(*h); delete h; }
+    int PF_GetKeyframeCount(int, int, int* n) { *n = int(keys.size()); return 0; }
+    int PF_KeyIndexToTime(int, int, int i, int* t, unsigned* s) {
+        ++timeCalls; *t = keys.at(i); *s = timeScale; return 0;
+    }
+    int PF_CheckoutKeyframe(int, int, int, void*, void*, PF_ParamDef* p) {
+        ++controls; p->u.fs_d.value = 2; return 0;
+    }
+    int PF_CheckinKeyframe(int, PF_ParamDef*) { return 0; }
+    int checkout(int id, int time, PF_ParamDef* p);
+    int checkin(PF_ParamDef* p) { ++checkins; *p = {}; return 0; }
+    int checkout_layer(int, int layer, int id, PF_RenderRequest* req, int, int, int, PF_CheckoutResult* r) {
+        assert(id > 0 && requests.emplace(id, req->rect).second);
+        if (layer == 0 || second) *r = {{0, 0, 64, 64}, 64, 64};
+        return 0;
+    }
+    int checkout_layer_pixels(int, int id, PF_EffectWorld** w) {
+        assert(requests.count(id) && live.insert(id).second);
+        ++pixelCalls; *w = &world; return 0;
+    }
+    int checkin_layer_pixels(int, int id) { assert(live.erase(id)); return 0; }
+    int checkout_output(int, PF_EffectWorld** w) { assert(!live.empty()); *w = &output; return 0; }
+    int transform_world(int, int, int, int, PF_EffectWorld*, PF_CompositeMode*, void*,
+                        PF_FloatMatrix* m, int, bool, PF_Rect* r, PF_EffectWorld* dst) {
+        assert(r->left >= 0 && r->top >= 0 && r->right <= dst->width && r->bottom <= dst->height);
+        draws.push_back(*m);
+        return int(draws.size()) == failDraw ? 71 : 0;
+    }
+} host;
+struct AEGP_SuiteHandler {
+    explicit AEGP_SuiteHandler(int = 0) {}
+    Host* ParamUtilsSuite3() { return &host; }
+    Host* HandleSuite1() { return &host; }
+};
+int GetXferMode(int i) { return i; }
+#define PF_CHECKOUT_PARAM(in,id,t,dt,scale,p) (in)->utils->checkout(id,t,p)
+#define PF_CHECKIN_PARAM(in,p) (in)->utils->checkin(p)
+#define PF_WORLD_IS_DEEP(output) false
+#define FIX_2_FLOAT(x) ((x)/65536.0)
+#include "source.inc"
+
+int Host::checkout(int id, int t, PF_ParamDef* p) {
+    if (id == failParam) return 42;
+    ++reads;
+    switch (id) {
+    case ANCHOR_DISK: case ROTATE_DISK: break;
+    case COUNT_DISK: p->u.fs_d.value = copies; break;
+    case MAX_COUNT_DISK: p->u.fs_d.value = limit; break;
+    case SKELETON_MAX_DUR: p->u.fs_d.value = 3; break;
+    case PLAYRATE_DISK: p->u.fs_d.value = rate; break;
+    case START_TIME_DISK: p->u.fs_d.value = start; break;
+    case OFFSET_COUNT_DISK: p->u.fs_d.value = sequence; break;
+    case RETURN_DISK: case RETURN2_DISK: p->u.bd.value = pingpong; break;
+    case IS_FROZEN_DISK: p->u.bd.value = frozen; break;
+    case IS_CONTROL_DISK: p->u.bd.value = control; break;
+    case IS_FLIP_DISK: p->u.bd.value = flip; break;
+    case OFFSET_DISK: p->u.td.x_value = offset * 65536; break;
+    case SCALE_SIZE_DISK: transformTimes.push_back(t); p->u.fs_d.value = 100; break;
+    case SINGLE_SCALE_DISK: case ROTATE_SCALE_DISK: p->u.fs_d.value = 100; break;
+    case XFER_MODE_DISK: p->u.pd.value = 1; break;
+    case SECOND_LAYER_DISK: if (second) p->u.ld = world; break;
+    case SKELETON_INPUT: p->u.ld = world; break;
+    default: assert(false);
+    }
+    return 0;
+}
+
+PF_InData in{&host};
+AEGP_SuiteHandler suites;
+LayerPack plan() {
+    LayerPack result{};
+    assert(!CalcLayerPack(&in, suites, result));
+    assert(host.reads == host.checkins);
+    return result;
+}
+
+void workload(int n, int copies, int now, int expectedReads, size_t sources) {
+    host = Host{};
+    host.keys.resize(n);
+    for (int i = 0; i < n; ++i) host.keys[i] = i;
+    host.copies = copies;
+    in.current_time = now;
+    auto p = plan();
+    printf("%d x %d: %d times, %d params, %zu sources, %zu draws\n",
+           n, copies, host.timeCalls, host.reads, p.sources.size(), p.draws.size());
+    assert(host.timeCalls == n && host.reads == expectedReads);
+    assert(p.sources.size() == sources && p.draws.size() == size_t(std::min(n * copies, 100)));
+}
+
+void playback() {
+    host = Host{};
+    host.keys = {15}; host.pingpong = true; host.sequence = 1; host.offset = 10;
+    in.current_time = 14; assert(plan().draws.empty());
+    in.current_time = 15; assert(plan().draws.front().matrix.mat[2][0] == 0);
+    assert(SequenceState(3, 3, true, true) == 1 && SequenceState(3, 3, true, false) == 2);
+    assert(SequenceState(3000000001LL, 0, true, true) == 3000000001.0);
+
+    host = Host{};
+    in.current_time = 30;
+    host.keys = {0, 20};
+    assert(plan().sources.back().time == 10);
+    host.keys.back() = 25;
+    assert(plan().sources.back().time == 5);
+    host.timeScale = 60; host.keys.back() = 50;
+    assert(plan().sources.back().time == 5);
+    host.rate = -1;
+    assert(plan().draws.empty());
+    host.start = 1; host.second = true;
+    auto p = plan();
+    assert(p.sources[0].layer == SECOND_LAYER_DISK && p.sources[0].time == 0);
+    assert(p.sources[1].layer == SKELETON_INPUT && p.sources[1].time == 25);
+
+    host = Host{};
+    in.current_time = 120; host.keys = {0, 100, 110};
+    host.flip = true; host.copies = 3.9; host.limit = 3.5; host.offset = 1;
+    p = plan();
+    assert(p.draws.size() == 4 && p.draws.front().matrix.mat[0][0] == -1);
+    assert(p.draws.front().matrix.mat[2][0] == -5 && p.draws.back().matrix.mat[2][0] == 8);
+    assert(host.transformTimes == std::vector<int>{120});
+    host.transformTimes.clear(); host.frozen = host.control = true;
+    p = plan();
+    assert((host.transformTimes == std::vector<int>{100, 110}));
+    assert(host.controls == 2 && p.draws.front().matrix.mat[2][0] == -2);
+    host.failParam = SCALE_SIZE_DISK;
+    LayerPack failed{};
+    assert(CalcLayerPack(&in, suites, failed) == 42 && host.reads == host.checkins);
+}
+
+void smart() {
+    host = Host{};
+    in.current_time = 30;
+    host.keys = {0, 10, 20}; host.rate = 0; host.offset = -5;
+    Request request{{{5, 0, 15, 20}}, 8};
+    Result result{};
+    PF_PreRenderExtra pre{&request, &result, &host};
+    assert(!PreRender(&in, nullptr, &pre));
+    assert(result.max_result_rect.left == -10 && result.max_result_rect.right == 64);
+    assert(result.result_rect.left == 5 && result.result_rect.right == 15);
+    assert(host.requests.at(1).left == 3 && host.requests.at(1).right == 27);
+    request.pre_render_data = result.pre_render_data;
+    PF_SmartRenderExtra render{&request, &host};
+    host.world.origin_x = 3; host.output.origin_x = 5;
+    assert(!SmartRender(&in, &render));
+    assert(host.pixelCalls == 1 && host.draws.size() == 3 && host.live.empty());
+    assert(host.draws[0].mat[2][0] == -2 && host.draws[2].mat[2][0] == -12);
+    host.draws.clear(); host.failDraw = 2;
+    assert(SmartRender(&in, &render) == 71 && host.live.empty());
+    assert(host.draws[0].mat[2][0] == -2);
+    result.delete_pre_render_data_func(result.pre_render_data);
+
+    host.requests.clear(); host.second = true; request.output_request.rect = {};
+    assert(!PreRender(&in, nullptr, &pre));
+    const auto& p = *static_cast<LayerPack*>(result.pre_render_data);
+    assert(p.sources.size() == 2 && p.sources[0].layer == SECOND_LAYER_DISK);
+    assert(result.max_result_rect.left == -10 && !HasArea(result.result_rect));
+    result.delete_pre_render_data_func(result.pre_render_data); // No SmartRender.
+}
+
+void geometry() {
+    const auto m = CloneMatrix({0.5, 2, 45, 1, 2}, 2, true, 0.5, 8, 7);
+    assert(std::abs(m.mat[0][1] + 1) < 1e-10 && std::abs(m.mat[1][0] + 1) < 1e-10);
+    assert(std::abs(m.mat[2][0] - 11) < 1e-10 && std::abs(m.mat[2][1] - 13) < 1e-10);
+    auto r = MapRect({0, 0, 5, 7}, CloneMatrix({0.5, 1, 0, -0.5, 0}, 1, false, 1, 0, 0));
+    assert(r.left == -1 && r.right == 3 && r.bottom == 4);
+    for (int depth : {8, 16, 32}) {
+        unsigned char rows[80];
+        std::memset(rows, 0xff, sizeof rows);
+        PF_EffectWorld dst{rows, 2, 2, 40};
+        assert(!ClearOutput(&dst, depth));
+        for (int i = 0; i < 80; ++i) assert(rows[i] == (i % 40 < depth ? 0 : 255));
+    }
+}
+
+void legacy() {
+    host = Host{};
+    host.copies = 100;
+    PF_OutData out{};
+    PF_ParamDef input{}; input.u.ld = host.world;
+    PF_ParamDef* params[] = {&input};
+    assert(!FrameSetup(&in, &out, params, nullptr));
+    in.frame_data = out.frame_data; in.output_origin_x = 3;
+    const int before = host.reads;
+    assert(!Render(&in, nullptr, params, &host.output));
+    assert(host.reads == before + 1 && host.draws.size() == 100);
+    host.failDraw = 101;
+    assert(Render(&in, nullptr, params, &host.output) == 71 && host.reads == host.checkins);
+    assert(host.draws.back().mat[2][0] == 3);
+    assert(!FrameSetdown(&in, &out) && host.handles == 0);
+    in.frame_data = nullptr;
+}
+
+int main() {
+    workload(1, 100, 30, 18, 1);
+    workload(10, 10, 30, 54, 10);
+    workload(90, 1, 90, 374, 90);
+    workload(10000, 100, 10000, 10017, 1);
+    geometry();
+    playback();
+    smart();
+    legacy();
+    puts("PASS: planner, SmartFX and legacy callback tests");
+}
