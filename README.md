@@ -7,6 +7,14 @@ This is an After Effects plugin that can be triggered by keyframes to clone laye
 
 You can contribute to translating this plugin into your language! For details, please refer to the [KTrigger_Strings.cpp](KTrigger_Strings.cpp) file in this repository.
 
+## 3.0 Beta 1 · 克隆扩展 / Clone extensions
+
+勾选 **启用克隆扩展**，可以给克隆设置寿命、逐个延迟、淡入淡出、独立播放、固定种子随机变化，以及最多六路素材。排列支持网格、圆形、螺旋和蒙版路径。展开 **渲染诊断** 可查看最近一次实际渲染路径、回退原因、活动克隆和缓存命中数。
+
+[用 12 个克隆做节拍环 · 参数说明和诊断](V3/README.md) · [编译与 AE 验收](tests/AE.md)
+
+Select **Enable clone extensions** for per-copy envelopes and delay, clip playback, seeded variation, a six-source pool, grids, circles, spirals and mask paths. Open **Render diagnostics** for the most recent render path, fallback reason, clone count and cache hits. The new controls default to off; use project copies for beta testing.
+
 ## 示例 Example
 
 ![示例图片](Image/image.png)

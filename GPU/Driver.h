@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cuda.h>
 #include "Batch.h"
+#include "InputCache.h"
 #include "KTriggerPtx.h"
 
 namespace ktcuda {
@@ -18,6 +19,7 @@ struct Driver {
     decltype(&cuModuleGetFunction) function = nullptr;
     decltype(&cuLaunchKernel) launch = nullptr;
     decltype(&cuStreamSynchronize) sync = nullptr;
+    decltype(&cuMemcpy2DAsync) copy = nullptr;
 
     template<class T>
     bool resolve(T& slot, const char* name) {
@@ -29,6 +31,7 @@ struct Driver {
 
     bool open() {
         dll = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (dll) resolve(copy, "cuMemcpy2DAsync_v2"); // Optional frame reuse.
         return dll && resolve(current, "cuCtxGetCurrent") &&
             resolve(push, "cuCtxPushCurrent_v2") && resolve(pop, "cuCtxPopCurrent_v2") &&
             resolve(load, "cuModuleLoadData") && resolve(unload, "cuModuleUnload") &&
@@ -60,6 +63,7 @@ struct Context {
 
 struct Device {
     Driver api;
+    mutable FrameCache cache;
     A_u_long index = 0;
     CUcontext context = nullptr;
     CUmodule module = nullptr;
@@ -98,6 +102,15 @@ struct Device {
             height = (std::min)(y1, height) - batch.startY;
             if (width <= 0 || height <= 0) return true;
         }
+        double coverage = 0;
+        for (int i=0; i<batch.count; ++i) {
+            const auto& op = batch.ops[i];
+            const int x = batch.startX + batch.dst.x, y = batch.startY + batch.dst.y;
+            const int w = (std::min)(x+width,op.right)-(std::max)(x,op.left);
+            const int h = (std::min)(y+height,op.bottom)-(std::max)(y,op.top);
+            if (w>0 && h>0) coverage += double(w)*h;
+        }
+        batch.dense = coverage >= .65 * double(width)*height*batch.count;
         void* params[] = {&batch};
         const auto entry = batch.mode == Blend::Front ? kernel : blendKernel;
         return api.launch(entry, (width + tile-1)/tile, (height + tile-1)/tile,

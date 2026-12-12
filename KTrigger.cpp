@@ -21,17 +21,20 @@
 
 #include "KTrigger.h"
 #include <Smart_Utils.h>
-#ifdef KTRIGGER_CUDA
 #include "SPBasic.h"
-#endif
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
 #include "KTrigger_Func.cpp"
 
+#undef STR
 #define	STR(_foo)	GetStringPtr(_foo, lang_tagZ)
 
 static A_char lang_tagZ[PF_APP_LANG_TAG_SIZE];
+
+#include "V3/Controls.h"
+#include "V3/Sequence.h"
 
 static PF_Err 
 About (	
@@ -43,7 +46,7 @@ About (
 	AEGP_SuiteHandler suites(in_data->pica_basicP);
 	
 	suites.ANSICallbacksSuite1()->sprintf(	out_data->return_msg,
-											"%s v%d.%d\r%s",
+											"%s v%d.%d beta 1\r%s",
 											STR(StrID_Name), 
 											PLUGIN_MAJOR_VERSION,
 											PLUGIN_MINOR_VERSION,
@@ -68,12 +71,12 @@ GlobalSetup (
 										PLUGIN_STAGE_VERSION, 
 										PLUGIN_BUILD_VERSION);
 
-	out_data->out_flags |=	PF_OutFlag_NON_PARAM_VARY |
+	out_data->out_flags |=	PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_NON_PARAM_VARY |
 							PF_OutFlag_WIDE_TIME_INPUT |
 							PF_OutFlag_DEEP_COLOR_AWARE |
 							PF_OutFlag_I_EXPAND_BUFFER;
 
-	out_data->out_flags2 |= PF_OutFlag2_SUPPORTS_THREADED_RENDERING |
+	out_data->out_flags2 |= PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG | PF_OutFlag2_SUPPORTS_THREADED_RENDERING |
 							PF_OutFlag2_SUPPORTS_SMART_RENDER |
 							PF_OutFlag2_FLOAT_COLOR_AWARE;
 #ifdef KTRIGGER_CUDA
@@ -316,6 +319,7 @@ ParamsSetup (
 		0,
 		RANDOM_DISK_ID);
 
+	ERR(AddControls(in_data));
 	out_data->num_params = SKELETON_NUM_PARAMS;
 
 	return err;
@@ -369,6 +373,7 @@ struct Draw {
 	size_t source;
 	A_long repeats;
 	PF_FloatMatrix matrix;
+	float opacity;
 };
 
 #ifdef KTRIGGER_CUDA
@@ -383,10 +388,17 @@ namespace ktcuda {
 }
 #endif
 
+#include "V3/Runtime.h"
+
 struct LayerPack {
+	InstanceId id = 0;
+	kt::Status status;
+	std::shared_ptr<kt::Runtime> runtime;
 #ifdef KTRIGGER_CUDA
 	std::vector<ktcuda::Prepared> gpu;
 	ktcuda::Blend gpuBlend = ktcuda::Blend::Unsupported;
+	PF_State inputStamp{};
+	bool cacheable = false;
 #endif
 	A_long xfer;
 	std::vector<Source> sources;
@@ -394,9 +406,21 @@ struct LayerPack {
 	bool opaqueCopy = false;
 };
 
+static void Publish(const LayerPack& plan, const char* route, const char* reason, size_t hits = 0) {
+	if (!plan.runtime) return;
+	auto result = plan.status;
+	result.backend = route;
+	result.reason = reason;
+	result.gpuHits = hits;
+	std::lock_guard<std::mutex> guard(plan.runtime->lock);
+	plan.runtime->last = result;
+}
+
 struct Trigger {
 	A_long index, time;
-	std::int64_t first, end;
+	std::int64_t newer;
+	A_long copies, begin, end;
+	double stagger;
 };
 
 // Copy the value before checkin. Failed checkouts never have a matching checkin.
@@ -438,10 +462,10 @@ public:
 		});
 	}
 
-	A_long blendMode()
+	A_long menu(A_long index, A_long time)
 	{
 		A_long mode = 0;
-		read(XFER_MODE_DISK, in->current_time, [&](const PF_ParamDef& p) { mode = p.u.pd.value; });
+		read(index, time, [&](const PF_ParamDef& p) { mode = p.u.pd.value; });
 		return mode;
 	}
 
@@ -455,18 +479,35 @@ public:
 		return tr;
 	}
 
-	bool hasSecondLayer(A_long time)
+	PF_PathID mask(A_long time)
+	{
+		PF_PathID id = PF_PathID_NONE;
+		read(KT_MASK, time, [&](const PF_ParamDef& p) { id = p.u.path_d.path_id; });
+		return id;
+	}
+
+	bool hasLayer(A_long layer, A_long time, PF_Rect& bounds)
 	{
 		bool present = false;
-		read(SECOND_LAYER_DISK, time, [&](const PF_ParamDef& p) { present = p.u.ld.data != nullptr; });
+		read(layer, time, [&](const PF_ParamDef& p) {
+			present = p.u.ld.data != nullptr;
+			bounds = {0,0,p.u.ld.width,p.u.ld.height};
+		});
 		return present;
 	}
 };
+
+#include "V3/History.h"
+#include "V3/Features.h"
 
 static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack& plan,
 	PF_PreRenderExtra* smart = nullptr)
 {
 	const A_long now = in->current_time;
+	plan.id = SequenceId(in);
+	plan.runtime = kt::runtime(plan.id);
+	plan.status.time = in->time_step ? A_long(std::int64_t(now)/in->time_step) : now;
+	plan.status.reason = "CPU build";
 	auto* keys = suites.ParamUtilsSuite3();
 	// Ask the host for the latest trigger, including an exact hit at now. The
 	// trigger can have zero copies and still select the secondary layer for older keys.
@@ -501,16 +542,24 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 	const auto limit = static_cast<std::int64_t>(std::ceil(sample.slider(MAX_COUNT_DISK, now)));
 	PF_FpLong anchorX = 0, anchorY = 0;
 	sample.point(ANCHOR_DISK, now, anchorX, anchorY);
-	plan.xfer = sample.blendMode();
+	plan.xfer = sample.menu(XFER_MODE_DISK, now);
 	if (sample.err || limit <= 0) return sample.err;
 
 	// Record ranges backwards from the tail. Only flip and sequence position need
 	// the absolute index; otherwise no keys before the visible tail matter.
 	Transform tr{};
 	bool haveTransform = false;
-	bool needsHistory = flip || (!control && sequence != 1);
+	const bool extended = sample.flag(KT_ENABLE);
+	if (sample.err) return sample.err;
+	kt::Layout layout;
+	if (extended) {
+		err = kt::ReadLayout(in,suites,sample,layout);
+		if (err) return err;
+	}
+	bool needsHistory = flip || (!control && sequence != 1) || extended;
 	std::vector<Trigger> triggers;
-	std::int64_t total = 0;
+	std::int64_t total = 0, bornCount = 0;
+	bool indexed = false;
 	for (A_long i = latest; i >= 0; --i) {
 		if (i != latest) {
 			if ((latest - i) % 256 == 0 && (err = PF_ABORT(in))) return err;
@@ -524,44 +573,84 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 		const bool active = static_cast<double>(age) / in->time_scale <= duration;
 		// If no batch survived the time window, no sequence index can be visible.
 		if (!active && (triggers.empty() || !needsHistory)) break;
+		if (!indexed && needsHistory && (bornCount >= limit || !active) && i >= 63 && plan.runtime) {
+			indexed = true;
+			bool used = false;
+			err = AddHistory(in,suites,sample,plan,i+1,total,used);
+			if (err) return err;
+			if (used) break;
+		}
 		const A_long key = static_cast<A_long>(time);
 		const A_long copies = static_cast<A_long>(sample.slider(COUNT_DISK, key));
 		if (sample.err) return sample.err;
 		if (copies <= 0) continue;
-		if (active && total < limit) {
+		if (active && bornCount < limit) {
 			// Without frozen transforms, a neutral offset/angle/scale at this
 			// output time makes even a very long sequence independent of history.
-			if (needsHistory && !flip && !frozen && !haveTransform) {
+			if (needsHistory && !extended && !flip && !frozen && !haveTransform) {
 				tr = sample.transform(now);
 				if (sample.err) return sample.err;
 				haveTransform = true;
 				needsHistory = tr.usesState();
 			}
-			triggers.push_back({i, key, total, (std::min)(limit, total + copies)});
+			// Future staggered copies keep their stable ordinal, but cannot
+			// evict clones that have already appeared from the on-screen cap.
+			const double stagger = extended ? sample.slider(KT_STAGGER,key)*in->time_scale : 0;
+			if (sample.err) return sample.err;
+			A_long born = copies;
+			if (stagger > 0) {
+				A_long lo = 0, hi = copies;
+				while (lo < hi) {
+					const auto mid = lo+(hi-lo)/2;
+					if (std::round(mid*stagger) <= age) lo = mid+1;
+					else hi = mid;
+				}
+				born = lo;
+			}
+			const auto keep = static_cast<A_long>((std::min)(limit-bornCount,std::int64_t(born)));
+			triggers.push_back({i,key,total,copies,born-keep,born,stagger});
+			bornCount += born;
 		}
 		total += copies;
-		if (total >= limit && !needsHistory) break;
+		if (bornCount >= limit && !needsHistory) break;
 	}
 
 	std::map<std::pair<A_long, A_long>, size_t> sources;
-	std::map<A_long, bool> secondAt;
+	struct LayerInfo { bool present; PF_Rect bounds; };
+	std::map<std::pair<A_long, A_long>, LayerInfo> available;
 	A_long probeId = 2;
+	auto exists = [&](A_long layer, A_long t) {
+		const auto item = available.emplace(std::make_pair(layer,t),LayerInfo{});
+		if (item.second) {
+			if (smart) {
+				PF_RenderRequest req = smart->input->output_request;
+				req.rect = {};
+				PF_CheckoutResult result{};
+				err = smart->cb->checkout_layer(in->effect_ref,layer,probeId,&req,t,
+					in->time_step,in->time_scale,&result);
+				probeId += 2;
+				item.first->second.present = result.ref_width>0 && result.ref_height>0;
+			} else {
+				item.first->second.present = sample.hasLayer(layer,t,item.first->second.bounds);
+				err = sample.err;
+			}
+		}
+		return item.first->second.present;
+	};
 	for (auto it = triggers.rbegin(); it != triggers.rend(); ++it) {
 		const Trigger& key = *it;
-		const PF_FpLong start = std::trunc(sample.slider(START_TIME_DISK, key.time) * in->time_scale);
-		const PF_FpLong rate = sample.slider(PLAYRATE_DISK, key.time);
+		const double start = std::trunc(sample.slider(START_TIME_DISK,key.time)*in->time_scale);
+		const double rate = sample.slider(PLAYRATE_DISK,key.time);
+		kt::Birth birth;
+		if (extended) birth.read(sample,key.time);
 		if (sample.err) return sample.err;
-		const PF_FpLong pull = (static_cast<double>(now) - key.time) * rate + start;
-		if (!(pull >= 0 && pull <= (std::numeric_limits<A_long>::max)())) continue;
-		const A_long time = static_cast<A_long>(pull);
-
-		PF_FpLong value = 0;
-		if (control) {
+		double value = 0;
+		if (control || birth.pool == 4) {
 			PF_ParamDef p{};
-			err = keys->PF_CheckoutKeyframe(in->effect_ref, SKELETON_GAIN, key.index, nullptr, nullptr, &p);
+			err = keys->PF_CheckoutKeyframe(in->effect_ref,SKELETON_GAIN,key.index,nullptr,nullptr,&p);
 			if (err) return err;
 			value = p.u.fs_d.value;
-			err = keys->PF_CheckinKeyframe(in->effect_ref, &p);
+			err = keys->PF_CheckinKeyframe(in->effect_ref,&p);
 			if (err) return err;
 		}
 		if (frozen || !haveTransform) {
@@ -570,49 +659,84 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 			haveTransform = true;
 		}
 
-		A_long layer = SKELETON_INPUT;
-		if (key.index != latest) {
-			auto entry = secondAt.emplace(time, false);
-			if (entry.second) {
-				if (smart) {
-					// An empty request queries layer metadata without rendering pixels.
-					PF_RenderRequest req = smart->input->output_request;
-					req.rect = {};
-					PF_CheckoutResult result{};
-					err = smart->cb->checkout_layer(in->effect_ref, SECOND_LAYER_DISK, probeId,
-						&req, time, in->time_step, in->time_scale, &result);
-					if (err) return err;
-					probeId += 2;
-					entry.first->second = result.ref_width > 0 && result.ref_height > 0;
-				} else {
-					entry.first->second = sample.hasSecondLayer(time);
-					if (sample.err) return sample.err;
-				}
+		// Compact the explicitly assigned sources, keeping the input at slot 1.
+		A_long pool[6] = {SKELETON_INPUT};
+		int count = 1;
+		if (birth.pool != 1) {
+			for (A_long layer : {SECOND_LAYER_DISK, KT_LAYER_3, KT_LAYER_4, KT_LAYER_5, KT_LAYER_6}) {
+				if (exists(layer,key.time)) pool[count++] = layer;
+				if (err) return err;
 			}
-			if (entry.first->second) layer = SECOND_LAYER_DISK;
 		}
-
-		size_t source = plan.sources.size();
-		// A constant state and no flip make every transform in the batch
-		// identical. Store it once, but preserve every blend operation.
-		const bool identical = !needsHistory || (!flip && !tr.usesState());
-		const A_long repeats = identical ? static_cast<A_long>(key.end - key.first) : 1;
-		for (auto i = total - key.end; i < total - key.first; i += repeats) {
+		const bool constant = !flip && (control || sequence == 1 || !tr.usesState()) &&
+			!birth.varies() && key.stagger == 0 && layout.mode == 1;
+		const A_long repeats = constant ? (key.end-key.begin) : 1;
+		const auto first = total - key.newer - key.copies;
+		const double since = double(now)-key.time;
+		size_t previous = plan.sources.size();
+		A_long previousTime = -1, previousLayer = -1;
+		for (auto i = first+key.begin; i < first+key.end; i += repeats) {
 			if ((i & 255) == 255 && (err = PF_ABORT(in))) return err;
-			const PF_FpLong state = control ? value : SequenceState(i, sequence, reverse, skipEnds);
-			const auto matrix = CloneMatrix(tr, state, flip && (i % 2), rotateScale, anchorX, anchorY);
-			PF_Rect region{};
-			if (!SourceRegion(matrix, smart ? smart->input->output_request.rect : PF_Rect{}, region)) continue;
-			if (source == plan.sources.size()) {
-				auto entry = sources.emplace(std::make_pair(layer, time), source);
-				if (entry.second) plan.sources.push_back({layer, time, 0, {}, {}, {}, false});
-				source = entry.first->second;
+			const auto local = i-first;
+			const double delay = std::round(key.stagger*double(local));
+			const double elapsed = since-delay;
+			if (delay>0) {
+				birth.envelope(sample,static_cast<A_long>(key.time+delay));
+				if (sample.err) return sample.err;
 			}
-			auto& src = plan.sources[source];
-			UnionLRect(&region, &src.request);
-			plan.draws.push_back({source, repeats, matrix});
+			const double alpha = birth.alpha(elapsed/in->time_scale,duration-delay/in->time_scale);
+			if (alpha <= 0) continue;
+			const kt::Variation random{extended ? kt::mix(kt::mix(birth.seed + std::uint32_t(key.time)*0x9e3779b9u) ^
+				kt::mix(std::uint32_t(local)+1u)) : 0u};
+			const double speed = birth.rate ? rate*(1+random.offset(1)*birth.rate) : rate;
+			const double pull = kt::sourceTick(birth,start,elapsed,speed,in->time_scale,in->time_step);
+			if (!(pull >= 0 && pull <= (std::numeric_limits<A_long>::max)())) continue;
+			const A_long time = static_cast<A_long>(pull);
+			A_long layer = SKELETON_INPUT;
+			if (birth.pool == 2) layer = pool[i%count];
+			else if (birth.pool == 3) layer = pool[int(random.unit(2)*count)];
+			else if (birth.pool == 4) layer = pool[int(kt::wrap(std::floor(value)-1,count))];
+			else if (key.index != latest) {
+				if (previousTime == time) layer = previousLayer;
+				else if (exists(SECOND_LAYER_DISK,time)) layer = SECOND_LAYER_DISK;
+				if (err) return err;
+			}
+			const double state = control ? value : SequenceState(i,sequence,reverse,skipEnds);
+			auto varied = tr;
+			if (birth.scale) varied.scale *= 1 + random.offset(3)*birth.scale;
+			const double angle = birth.rotation ? random.offset(4)*birth.rotation : 0;
+			auto m = CloneMatrix(varied,state,flip && i%2,rotateScale,anchorX,anchorY,angle);
+			if (extended) {
+				const auto point = layout.position(i,anchorX,anchorY);
+				m.mat[2][0] += point.x + birth.x*layout.xScale*random.offset(5);
+				m.mat[2][1] += point.y + birth.y*layout.yScale*random.offset(6);
+			}
+			PF_Rect region{};
+			if (!SourceRegion(m, smart ? smart->input->output_request.rect : PF_Rect{},region)) continue;
+			if (layer != previousLayer || time != previousTime) {
+				const auto id = std::make_pair(layer,time);
+				auto foundSource = sources.find(id);
+				if (foundSource == sources.end()) {
+					foundSource = sources.emplace(id,plan.sources.size()).first;
+					PF_Rect bounds{};
+					if (!smart && layer != SKELETON_INPUT) {
+						if (!available.count(id)) exists(layer,time);
+						if (err) return err;
+						bounds = available.at(id).bounds;
+					}
+					plan.sources.push_back({layer,time,0,{},bounds,{},false});
+				}
+				previous = foundSource->second;
+				previousLayer = layer;
+				previousTime = time;
+			}
+			auto& src = plan.sources[previous];
+			UnionLRect(&region,&src.request);
+			plan.draws.push_back({previous,repeats,m,float(alpha)});
+			plan.status.active += repeats;
 		}
 	}
+	plan.status.sources = plan.sources.size();
 	return PF_Err_NONE;
 }
 
@@ -629,7 +753,8 @@ static PF_Err FrameSetup(PF_InData* in_data, PF_OutData* out_data,
 		static_cast<A_long>(std::ceil(double(in_data->height) * in_data->downsample_y.num / in_data->downsample_y.den))};
 	PF_Rect area = params[SKELETON_INPUT]->u.ld.extent_hint;
 	for (const auto& draw : plan->draws) {
-		PF_Rect bounds = MapRect(input, draw.matrix);
+		const auto& source = plan->sources[draw.source];
+		PF_Rect bounds = MapRect(HasArea(source.bounds) ? source.bounds : input, draw.matrix);
 		UnionLRect(&bounds, &area);
 	}
 	out_data->origin.h = area.left < 0 ? -area.left : 0;
@@ -681,8 +806,10 @@ static PF_Err ClearOutput(PF_EffectWorld* output, A_long depth)
 	return PF_Err_NONE;
 }
 
+#include "V3/Parallel.h"
+
 static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
-	const Draw& draw, A_long mode, const Source* smartSource)
+	const Draw& draw, A_long mode, const Source* smartSource, A_long depth, bool& threaded)
 {
 	if (!src || !src->data) return PF_Err_NONE;
 	PF_FloatMatrix matrix = draw.matrix;
@@ -712,16 +839,21 @@ static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
 	PF_Rect rect = ClipRect(MapRect(input, matrix, direct ? 0 : 1),
 		{0, 0, dst->width, dst->height});
 	if (!HasArea(rect)) return PF_Err_NONE;
+	PF_Err workerError = PF_Err_NONE;
+	if (direct && kt::parallel(in,src,dst,rect,matrix,depth,draw,transfer==PF_Xfer_BEHIND,workerError)) {
+		threaded = true;
+		return workerError;
+	}
 	PF_CompositeMode blend{};
 	blend.xfer = transfer;
-	blend.opacity = 255;
-	blend.opacitySu = PF_MAX_CHAN16;
+	blend.opacity = static_cast<A_u_char>(std::lround(draw.opacity*255));
+	blend.opacitySu = static_cast<A_u_short>(std::lround(draw.opacity*PF_MAX_CHAN16));
 	for (A_long i = 0; i < draw.repeats; ++i) {
 		if (i && i % 8 == 0) {
 			const PF_Err cancel = PF_ABORT(in);
 			if (cancel) return cancel;
 		}
-		const PF_Err err = in->utils->transform_world(in->effect_ref, in->quality, in->in_flags, in->field,
+		const PF_Err err = in->utils->transform_world(in->effect_ref, in->quality, PF_MF_Alpha_PREMUL, in->field,
 			src, &blend, nullptr, &matrix, 1, true, &rect, dst);
 		if (err) return err;
 	}
@@ -733,7 +865,9 @@ static PF_Err Render(PF_InData* in_data, PF_OutData*, PF_ParamDef*[], PF_LayerDe
 	if (!in_data->frame_data || !*in_data->frame_data) return PF_Err_BAD_CALLBACK_PARAM;
 	const auto* plan = *reinterpret_cast<LayerPack**>(*in_data->frame_data);
 	if (!plan || !output) return PF_Err_BAD_CALLBACK_PARAM;
-	PF_Err err = ClearOutput(output, PF_WORLD_IS_DEEP(output) ? 16 : 8);
+	const A_long depth = PF_WORLD_IS_DEEP(output) ? 16 : 8;
+	bool threaded = false;
+	PF_Err err = ClearOutput(output, depth);
 	// Keep only one historical frame live on the legacy path.
 	for (size_t i = 0; !err && i < plan->draws.size();) {
 		const size_t index = plan->draws[i].source;
@@ -743,11 +877,12 @@ static PF_Err Render(PF_InData* in_data, PF_OutData*, PF_ParamDef*[], PF_LayerDe
 		if (err) break;
 		do {
 			if (i % 8 == 0 && (err = PF_ABORT(in_data))) break;
-			err = Composite(in_data, &p.u.ld, output, plan->draws[i++], plan->xfer, nullptr);
+			err = Composite(in_data, &p.u.ld, output, plan->draws[i++], plan->xfer, nullptr, depth, threaded);
 		} while (!err && i < plan->draws.size() && plan->draws[i].source == index);
 		const PF_Err release = PF_CHECKIN_PARAM(in_data, &p);
 		if (!err) err = release;
 	}
+	if (!err) Publish(*plan,"CPU","Legacy render");
 	return err;
 }
 
@@ -807,7 +942,7 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 		// Only the returned result_rect is guaranteed opaque, never the
 		// entire max_result_rect. Resampling can create translucent edges.
 		const bool aligned = canCover && PixelTranslation(draw.matrix);
-		const bool opaque = aligned && src.solid;
+		const bool opaque = aligned && src.solid && draw.opacity == 1.f;
 		PF_Rect hit = ClipRect(tile, MapRect(src.result, draw.matrix, aligned ? 0 : 1));
 		if (!HasArea(hit)) continue;
 		if (behind) {
@@ -836,10 +971,11 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 		if (ktcuda::prepare(in_data, extra, *plan))
 			extra->output->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
 	} catch (const std::bad_alloc&) {
-		// GPU metadata is optional; the completed CPU plan is still usable.
+		plan->status.reason = "GPU plan allocation";
 	}
 #endif
 	extra->output->delete_pre_render_data_func = DeletePlan;
+	if (plan->draws.empty() && HasArea(extra->input->output_request.rect) && plan->sources.empty()) Publish(*plan,"Idle","No active clones");
 	extra->output->pre_render_data = plan.release();
 	return PF_Err_NONE;
 }
@@ -881,6 +1017,7 @@ static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
 		PF_EffectWorld* world;
 		bool checkedOut;
 	};
+	bool threaded = false;
 	std::vector<Pixels> pixels(plan->sources.size());
 	PF_EffectWorld* output = nullptr;
 	PF_Err err = PF_Err_NONE;
@@ -904,7 +1041,7 @@ static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
 			if (!copied) err = ClearOutput(output, extra->input->bitdepth);
 			if (err) break;
 		}
-		if (!copied) err = Composite(in_data, p.world, output, draw, plan->xfer, &plan->sources[draw.source]);
+		if (!copied) err = Composite(in_data, p.world, output, draw, plan->xfer, &plan->sources[draw.source], extra->input->bitdepth, threaded);
 		if (i == plan->sources[draw.source].lastDraw) {
 			const PF_Err release = extra->cb->checkin_layer_pixels(ref, CheckoutId(draw.source));
 			p.checkedOut = false;
@@ -916,8 +1053,11 @@ static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
 			if (pixels[i].checkedOut) extra->cb->checkin_layer_pixels(ref, CheckoutId(i));
 		}
 	}
+	if (!err) Publish(*plan,threaded ? "CPU MT" : "CPU",plan->status.reason);
 	return err;
 }
+
+#include "V3/Diagnostics.h"
 
 extern "C" DllExport
 PF_Err PluginDataEntryFunction2(
@@ -979,6 +1119,25 @@ EffectMain(
 									output);
 				break;
 
+			case PF_Cmd_SEQUENCE_SETUP:
+			case PF_Cmd_SEQUENCE_RESETUP:
+				err = SetupSequence(in_data, out_data);
+				break;
+			case PF_Cmd_SEQUENCE_SETDOWN:
+				err = ReleaseSequence(in_data, out_data);
+				break;
+			case PF_Cmd_GLOBAL_SETDOWN:
+				kt::retire(0);
+				break;
+			case PF_Cmd_UPDATE_PARAMS_UI:
+				err = Readouts(in_data, params);
+				break;
+			case PF_Cmd_USER_CHANGED_PARAM:
+				if (extra && static_cast<PF_UserChangedParamExtra*>(extra)->param_index >= KT_ENABLE) {
+					err = Readouts(in_data, params);
+					out_data->out_flags |= PF_OutFlag_REFRESH_UI;
+				}
+				break;
 			case PF_Cmd_FRAME_SETUP:
 
 				err = FrameSetup(	in_data,
@@ -1005,7 +1164,7 @@ EffectMain(
 				err = ktcuda::setup(in_data, out_data, static_cast<PF_GPUDeviceSetupExtra*>(extra));
 				break;
 			case PF_Cmd_GPU_DEVICE_SETDOWN:
-				err = ktcuda::setdown(static_cast<PF_GPUDeviceSetdownExtra*>(extra));
+				err = ktcuda::setdown(in_data, static_cast<PF_GPUDeviceSetdownExtra*>(extra));
 				break;
 			case PF_Cmd_SMART_RENDER_GPU:
 				err = ktcuda::render(in_data, static_cast<PF_SmartRenderExtra*>(extra));

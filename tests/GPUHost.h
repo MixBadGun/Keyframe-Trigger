@@ -3,7 +3,7 @@
 #include <Windows.h>
 #include <cuda.h>
 
-constexpr int PF_GPU_Framework_CUDA = 3, PF_Quality_HI = 1;
+constexpr int PF_GPU_Framework_CUDA = 3;
 constexpr int PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 = 1 << 25;
 constexpr int PF_RenderOutputFlag_GPU_RENDER_POSSIBLE = 2;
 constexpr int PF_Err_INTERNAL_STRUCT_DAMAGED = 512;
@@ -25,6 +25,18 @@ struct PF_GPUDeviceSetdownInput { void* gpu_data; };
 struct PF_GPUDeviceSetdownExtra { PF_GPUDeviceSetdownInput* input; };
 struct PF_GPUDeviceSuite1 {
     PF_GPUDeviceInfo info{};
+    mutable int allocations = 0;
+    int AllocateDeviceMemory(int,unsigned,size_t bytes,void** p) const {
+        CUdeviceptr d{};
+        if (cuMemAlloc(&d,bytes)) return 4;
+        ++allocations;
+        *p = reinterpret_cast<void*>(d);
+        return 0;
+    }
+    int FreeDeviceMemory(int,unsigned,void* p) const {
+        --allocations;
+        return int(cuMemFree(reinterpret_cast<CUdeviceptr>(p)));
+    }
     int GetDeviceInfo(int, unsigned, PF_GPUDeviceInfo* target) const { *target = info; return 0; }
     int GetGPUWorldDeviceIndex(int, PF_EffectWorld*, unsigned* index) const { *index = 0; return 0; }
     int GetGPUWorldData(int, PF_EffectWorld* w, void** data) const { *data = w->device; return 0; }

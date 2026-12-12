@@ -70,15 +70,22 @@ __device__ __forceinline__ void composite(const Batch& batch) {
     const int by = batch.startY + int(blockIdx.y)*tile + batch.dst.y;
     __shared__ unsigned mask;
     const int lane = threadIdx.y*tile + threadIdx.x;
-    if (lane < 32) {
-        const Op& op = batch.ops[lane];
-        const bool hit = lane < batch.count && bx < op.right && by < op.bottom &&
-                         bx+tile > op.left && by+tile > op.top;
-        const unsigned bits = __ballot_sync(0xffffffffu, hit);
-        if (!lane) mask = bits;
+    unsigned bits;
+    if (batch.dense) {
+        // All lanes take this branch together. Avoid a barrier and culling
+        // work when most draws cover almost the entire launch region.
+        bits = 0xffffffffu >> (maxDraws-batch.count);
+    } else {
+        if (lane < 32) {
+            const Op& op = batch.ops[lane];
+            const bool hit = lane < batch.count && bx < op.right && by < op.bottom &&
+                             bx+tile > op.left && by+tile > op.top;
+            const unsigned vote = __ballot_sync(0xffffffffu, hit);
+            if (!lane) mask = vote;
+        }
+        __syncthreads();
+        bits = mask;
     }
-    __syncthreads();
-    unsigned bits = mask;
     if (!bits && !batch.first) return;
     const int col = batch.startX + blockIdx.x*tile + threadIdx.x;
     const int row = batch.startY + blockIdx.y*tile + threadIdx.y;
@@ -91,7 +98,9 @@ __device__ __forceinline__ void composite(const Batch& batch) {
         bits &= bits - 1;
         if (x < op.left || y < op.top || x >= op.right || y >= op.bottom) continue;
         if (!front && batch.mode == Blend::Behind && acc.w == 1.f) break;
-        const float4 p = sample(op, x, y);
+        float4 p = sample(op, x, y);
+        if (op.opacity != 1.f)
+            p = make_float4(p.x*op.opacity,p.y*op.opacity,p.z*op.opacity,p.w*op.opacity);
         if (front) {
             const float t = 1.f-p.w;
             acc = make_float4(p.x + t*acc.x, p.y + t*acc.y, p.z + t*acc.z, p.w + t*acc.w);

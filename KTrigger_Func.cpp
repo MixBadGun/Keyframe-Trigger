@@ -25,11 +25,11 @@ struct Transform {
 
 // Row vectors, pre-multiplied in the same order as the original 2.5.x transforms.
 static PF_FloatMatrix CloneMatrix(const Transform& tr, PF_FpLong state, bool flip,
-	PF_FpLong rotateScale, PF_FpLong anchorX, PF_FpLong anchorY)
+	PF_FpLong rotateScale, PF_FpLong anchorX, PF_FpLong anchorY, PF_FpLong angleOffset = 0)
 {
 	const PF_FpLong scale = tr.singleScale == 1 ? tr.scale : tr.scale * std::pow(tr.singleScale, state);
 	const PF_FpLong sx = flip ? -scale : scale;
-	const PF_FpLong theta = tr.angle * state * (PF_PI / 180.0);
+	const PF_FpLong theta = (tr.angle * state + angleOffset) * (PF_PI / 180.0);
 	const PF_FpLong c = theta == 0 ? 1 : std::cos(theta);
 	const PF_FpLong s = theta == 0 ? 0 : std::sin(theta);
 	PF_FloatMatrix matrix = {{

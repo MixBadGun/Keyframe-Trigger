@@ -41,7 +41,7 @@ resource 'PiPL' (16000) {
 		},
 		/* [8] */
 		AE_Effect_Version {
-			1222145	/* 2.5.4 */
+			1573889	/* 3.0.0 beta 1 */
 		},
 		/* [9] */
 		AE_Effect_Info_Flags {
@@ -49,13 +49,13 @@ resource 'PiPL' (16000) {
 		},
 		/* [10] */
 		AE_Effect_Global_OutFlags {
-		0x02000206 /* wide time, non-param vary, expand buffer, deep color */
+		0x06000206 /* wide time, non-param vary, expand, deep color, update UI */
 		},
 		AE_Effect_Global_OutFlags_2 {
 #ifdef KTRIGGER_CUDA
-		0x0A001400 /* CPU flags plus PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 */
+		0x0A001408 /* CPU flags plus PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 */
 #else
-		0x08001400
+		0x08001408
 #endif
 		},
 		/* [11] */

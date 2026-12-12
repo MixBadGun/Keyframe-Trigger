@@ -17,6 +17,7 @@ struct Op {
     Image src;
     long long xx, yx, tx, xy, yy, ty; // inverse, Q28.36, in layer coordinates
     int left, top, right, bottom, repeats;
+    float opacity;
 };
 
 // Private kernel ABI, independent of the AE SDK constants and popup numbering.
@@ -29,6 +30,7 @@ struct Batch {
     Image dst;
     int count, first, startX, startY;
     Blend mode;
+    int dense;
     Op ops[maxDraws];
 };
 static_assert(sizeof(Image) == 32 && sizeof(Op) == 104 && sizeof(Batch) <= 4096,

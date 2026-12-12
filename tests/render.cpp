@@ -8,6 +8,8 @@
 #include <memory>
 #include <set>
 #include <vector>
+#include <string>
+#include "HostV3.h"
 
 using A_long = int;
 using A_u_long = unsigned;
@@ -26,6 +28,7 @@ enum {
     PF_Xfer_LUMINOSITY, PF_Xfer_ALPHA_ADD = 22, PF_Xfer_EXCLUSION = 25, PF_Xfer_SUBTRACT = 37,
     PF_Xfer_DIVIDE
 };
+constexpr int PF_MF_Alpha_PREMUL = 0, PF_PUI_DISABLED = 32;
 constexpr int TRUE = 1, PF_Field_FRAME = 0, PF_MAX_CHAN16 = 32768;
 constexpr double PF_PI = 3.141592653589793;
 struct PF_FloatMatrix { double mat[3][3]; };
@@ -43,11 +46,14 @@ struct PF_EffectWorld {
 };
 using PF_LayerDef = PF_EffectWorld;
 struct PF_ParamDef {
+    char name[32];
+    int ui_flags;
     struct {
         struct { double value; } fs_d;
         struct { int value; } bd, pd, ad;
         struct { int x_value, y_value; } td;
         PF_LayerDef ld;
+        struct { unsigned path_id; } path_d;
     } u;
 };
 struct PF_CompositeMode { int xfer, opacity, opacitySu; };
@@ -78,10 +84,12 @@ struct PF_InData {
     SPBasicSuite* pica_basicP = nullptr;
     int effect_ref = 0, width = 64, height = 64;
     int output_origin_x = 0, output_origin_y = 0, quality = 0, in_flags = 0, field = 0;
-    Ratio downsample_x, downsample_y;
+    Ratio downsample_x, downsample_y, pixel_aspect_ratio;
+    InstanceId token = 0;
+    PF_Handle sequence_data = nullptr;
     PF_Handle frame_data = nullptr;
 };
-struct PF_OutData { int out_flags2; PF_Handle frame_data; int width, height; struct { int h, v; } origin; };
+struct PF_OutData { int out_flags2, out_flags; PF_Handle sequence_data; PF_Handle frame_data; int width, height; struct { int h, v; } origin; };
 
 void UnionLRect(PF_Rect* a, PF_Rect* b) {
     if (a->left >= a->right || a->top >= a->bottom) return;
@@ -90,7 +98,12 @@ void UnionLRect(PF_Rect* a, PF_Rect* b) {
     b->right = std::max(a->right, b->right); b->bottom = std::max(a->bottom, b->bottom);
 }
 unsigned char buffer[64 * 64 * 16]{};
-struct Host {
+struct Host : TestSuites {
+    bool extended = false;
+    std::map<int,double> settings;
+    std::set<int> layers;
+    Iterate iterate_generic = nullptr;
+    int lastOpacity = 0;
     std::vector<int> keys{0};
     std::map<int, double> copiesAt;
     double copies = 1, limit = 100, rate = 1, start = 0;
@@ -142,7 +155,7 @@ struct Host {
     int checkin(PF_ParamDef* p) { ++checkins; *p = {}; return 0; }
     int checkout_layer(int, int layer, int id, PF_RenderRequest* req, int time, int, int, PF_CheckoutResult* r) {
         assert(id > 0 && requests.emplace(id, req->rect).second);
-        if (layer == 0 || second) {
+        if (layer == 0 || (layer==28 && second) || layers.count(layer)) {
             r->max_result_rect = maxBounds;
             r->solid = solid || time == solidTime;
             lastMask = req->channel_mask;
@@ -172,26 +185,34 @@ struct Host {
     int transform_world(int, int, int, int, PF_EffectWorld*, PF_CompositeMode* blend, void*,
                         PF_FloatMatrix* m, int, bool, PF_Rect* r, PF_EffectWorld* dst) {
         assert(r->left >= 0 && r->top >= 0 && r->right <= dst->width && r->bottom <= dst->height);
-        lastXfer = blend->xfer;
+        lastXfer = blend->xfer; lastOpacity = blend->opacity;
         transformPixels += (r->right-r->left) * (r->bottom-r->top);
         draws.push_back(*m);
         return int(draws.size()) == failDraw ? 71 : 0;
     }
 } host;
 struct AEGP_SuiteHandler {
+    Host* callbacks = &host;
     explicit AEGP_SuiteHandler(SPBasicSuite* = nullptr) {}
-    Host* ParamUtilsSuite3() { return &host; }
-    Host* HandleSuite1() { return &host; }
+    Host* ParamUtilsSuite3() { return callbacks; }
+    Host* PathQuerySuite1() { return callbacks; }
+    Host* PathDataSuite1() { return callbacks; }
+    Host* HandleSuite1() { return callbacks; }
 };
+InstanceId SequenceId(PF_InData* data) { return data->token; }
+char* controlName(PF_ParamDef& p,int) { return p.name; }
+#define PF_DISPOSE_HANDLE(h) host.host_dispose_handle(h)
 #define PF_CHECKOUT_PARAM(in,id,t,dt,scale,p) (in)->utils->checkout(id,t,p)
 #define PF_CHECKIN_PARAM(in,p) (in)->utils->checkin(p)
 #ifdef KTRIGGER_CUDA
 enum PF_Cmd {
-    PF_Cmd_ABOUT, PF_Cmd_GLOBAL_SETUP, PF_Cmd_PARAMS_SETUP, PF_Cmd_FRAME_SETUP,
+    PF_Cmd_SEQUENCE_SETUP, PF_Cmd_SEQUENCE_RESETUP, PF_Cmd_SEQUENCE_SETDOWN, PF_Cmd_GLOBAL_SETDOWN,
+    PF_Cmd_UPDATE_PARAMS_UI, PF_Cmd_USER_CHANGED_PARAM, PF_Cmd_ABOUT, PF_Cmd_GLOBAL_SETUP, PF_Cmd_PARAMS_SETUP, PF_Cmd_FRAME_SETUP,
     PF_Cmd_FRAME_SETDOWN, PF_Cmd_RENDER, PF_Cmd_SMART_PRE_RENDER, PF_Cmd_SMART_RENDER,
     PF_Cmd_GPU_DEVICE_SETUP, PF_Cmd_GPU_DEVICE_SETDOWN, PF_Cmd_SMART_RENDER_GPU
 };
 // UI and host registration are not used by the render tests.
+int SetupSequence(...) { return 0; }
 int About(...) { return 0; }
 int GlobalSetup(...) { return 0; }
 int ParamsSetup(...) { return 0; }
@@ -228,9 +249,18 @@ int Host::checkout(int id, int t, PF_ParamDef* p) {
     case SCALE_SIZE_DISK: transformTimes.push_back(t); p->u.fs_d.value = scalePercent; break;
     case SINGLE_SCALE_DISK: case ROTATE_SCALE_DISK: p->u.fs_d.value = 100; break;
     case XFER_MODE_DISK: p->u.pd.value = mode; break;
-    case SECOND_LAYER_DISK: if (second) p->u.ld = world; break;
+    case KT_ENABLE: p->u.bd.value = extended; break;
+    case KT_LAYOUT: case KT_PLAY: case KT_POOL:
+        p->u.pd.value = settings.count(id) ? int(settings.at(id)) : 1; break;
+    case KT_MASK: p->u.path_d.path_id = unsigned(settings[id]); break;
+    case KT_LAYER_3: case KT_LAYER_4: case KT_LAYER_5: case KT_LAYER_6:
+    case SECOND_LAYER_DISK:
+        if ((id==SECOND_LAYER_DISK && second) || layers.count(id)) p->u.ld = world;
+        break;
     case SKELETON_INPUT: p->u.ld = world; break;
-    default: assert(false);
+    default:
+        assert(id > KT_ENABLE && id < KT_STATUS_GROUP);
+        p->u.fs_d.value = settings.count(id) ? settings.at(id) : id==KT_ALPHA ? 100 : id==KT_CLIP ? 1 : 0;
     }
     return 0;
 }
@@ -266,7 +296,7 @@ void tail() {
     host.copies = 100;
     in.current_time = 9999;
     auto p = plan();
-    assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
+    assert(host.reads == 19 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
     printf("10000 x 100 (default sequence): %d time, %d params, %zu record(s)\n",
            host.timeCalls, host.reads, p.draws.size());
     in.current_time = 400;
@@ -287,7 +317,7 @@ void neutralHistory() {
     host.copies = 100;
     in.current_time = 9999;
     auto p = plan();
-    assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
+    assert(host.reads == 19 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
     printf("Neutral sequence: %d params, %d time, %zu record\n", host.reads, host.timeCalls, p.draws.size());
     host.reads = host.checkins = host.timeCalls = 0;
     in.current_time = 10200;
@@ -534,15 +564,17 @@ void legacy() {
     in.frame_data = nullptr;
 }
 
+#include "v3.h"
 #ifdef KTRIGGER_CUDA
 #include "gpu_tests.h"
 #endif
 
 int main() {
-    workload(1, 100, 30, 18, 1);
-    workload(10, 10, 30, 54, 10);
-    workload(90, 1, 90, 374, 90);
-    workload(10000, 100, 10000, 10017, 1);
+    setvbuf(stdout,nullptr,_IONBF,0);
+    workload(1, 100, 30, 19, 1);
+    workload(10, 10, 30, 55, 10);
+    workload(90, 1, 90, 375, 90);
+    workload(10000, 100, 10000, 10018, 1);
     tail();
     neutralHistory();
     geometry();
@@ -552,6 +584,7 @@ int main() {
     cancellation();
     opaqueStack();
     legacy();
+    v3();
 #ifdef KTRIGGER_CUDA
     testCuda();
 #endif

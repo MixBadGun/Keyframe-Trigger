@@ -102,7 +102,7 @@ struct Comparison {
     int maxCodes = 0;
 };
 
-Comparison compareGpu(Request req, const char* name, bool fail = false, bool palette = false) {
+Comparison compareGpu(Request req, const char* name, bool fail = false, bool palette = false, int cacheHits = 0) {
     Result result{};
     PF_PreRenderExtra pre{&req, &result, &host};
     assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
@@ -125,8 +125,40 @@ Comparison compareGpu(Request req, const char* name, bool fail = false, bool pal
         result.delete_pre_render_data_func(result.pre_render_data);
         return {};
     }
-    assert(!err && host.pixelCalls == int(frames.size()));
+    assert(!err && host.pixelCalls + cacheHits == int(frames.size()));
+    if (plan.runtime) {
+        const auto stats = plan.runtime->last;
+        assert(std::string(stats.backend)=="CUDA" && stats.gpuHits==size_t(cacheHits));
+        assert(stats.active>0 && stats.sources==frames.size());
+    }
     checked(cuMemcpyDtoH(out.cpu.data(), out.device, out.bytes()));
+    if (cacheHits) {
+        // Simultaneous MFR readers pin the same immutable device copies,
+        // but use independent outputs and host checkout lifetimes.
+        CUcontext ctx = nullptr;
+        checked(cuCtxGetCurrent(&ctx));
+        std::thread readers[3];
+        for (auto& reader: readers) reader = std::thread([&] {
+            checked(cuCtxPushCurrent(ctx));
+            {
+                Host h;
+                h.requests = host.requests;
+                h.worlds = host.worlds;
+                PF_InData data = in;
+                data.utils = &h;
+                DevicePixels target(0,h.output,r.left,r.top,width,height,pitch);
+                PF_SmartRenderExtra concurrent{&req,&h};
+                assert(!EffectMain(PF_Cmd_SMART_RENDER_GPU,&data,nullptr,nullptr,nullptr,&concurrent));
+                assert(h.pixelCalls==1 && h.live.empty());
+                checked(cuMemcpyDtoH(target.cpu.data(),target.device,target.bytes()));
+                assert(target.cpu == out.cpu);
+            }
+            CUcontext popped = nullptr;
+            checked(cuCtxPopCurrent(&popped));
+        });
+        for (auto& reader: readers) reader.join();
+        puts("PASS: concurrent GPU readers, one checkout each");
+    }
     Comparison error;
     const int levels = levelsFor(req.bitdepth);
     for (int row = 0; row < height; ++row) for (int col = 0; col < pitch; ++col) {
@@ -152,6 +184,7 @@ Comparison compareGpu(Request req, const char* name, bool fail = false, bool pal
                     for (int c = 0; c < 4; ++c) p[c] += w*src[c];
                 }
             }
+            for (double& c:p) c *= d.opacity;
             for (int n = 0; n < d.repeats; ++n) reference(host.mode, p, dst);
         }
         for (int c = 0; c < 4; ++c) {
@@ -308,6 +341,29 @@ void testCuda() {
     host.keys = {4, 14, 20};
     host.angle = 15; host.centerX = 32; host.centerY = 32; host.flip = true;
     compareGpu(req, "Rotation and flip");
+    in.token=501;
+    host=Host{};
+    host.extended=true;
+    host.settings={{KT_POOL,2},{KT_LAYOUT,2},{KT_SLOTS,2},{KT_ALPHA,75},{KT_FADE_IN,2},
+                   {KT_SPACING_X,8},{KT_SPACING_Y,12},{KT_SEED,35},{KT_JITTER_RATE,25}};
+    host.layers={KT_LAYER_3,KT_LAYER_5};
+    host.copies=4;
+    compareGpu(req,"GPU fade + grid + pool");
+    host=Host{};
+    host.offset=1; host.sequence=33; host.copies=33; host.scalePercent=50;
+    compareGpu(req,"Adaptive dispatch");
+    assert(std::string(kt::runtime(in.token)->last.reason)=="Adaptive");
+    for(int attempt=0; attempt<5; ++attempt) {
+        host=Host{};
+        host.keys={0,4,10}; host.rate=0;
+        host.startAt={{0,0},{4,1},{10,2}};
+        host.generation=attempt<3 ? 11 : 12;
+        ++in.current_time;
+        if (attempt==4) in.token=502;
+        compareGpu(req,"GPU reuse",false,false,attempt==2 ? 2 : 0);
+    }
+    kt::retire(501); kt::retire(502);
+    in.token=0; in.current_time=30;
 #ifdef KT_BENCHMARK
     benchmark(req, "100 small sprites", 128, 96, 100, 100);
     benchmark(req, "24 rotated full frames", 3840, 2160, 24, 24);
@@ -331,7 +387,7 @@ void testCuda() {
     rejected(req); // A bad device layout disables subsequent GPU requests.
     PF_GPUDeviceSetdownInput release{state.gpu_data};
     PF_GPUDeviceSetdownExtra end{&release};
-    assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETDOWN, &in, &output, nullptr, nullptr, &end) && !suitesMock.acquired);
+    assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETDOWN, &in, &output, nullptr, nullptr, &end) && !suitesMock.acquired && !suitesMock.gpu.allocations);
     checked(cuStreamDestroy(stream));
     checked(cuDevicePrimaryCtxRelease(gpu));
     puts("PASS: real CUDA dispatch, fallback, lifetime and error handling");

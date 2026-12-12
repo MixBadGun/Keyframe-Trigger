@@ -65,10 +65,10 @@ typedef short int			int16;
 
 /* Versioning information */
 
-#define	PLUGIN_MAJOR_VERSION	2
-#define	PLUGIN_MINOR_VERSION	5
-#define	PLUGIN_BUG_VERSION		4
-#define	PLUGIN_STAGE_VERSION	PF_Stage_RELEASE
+#define	PLUGIN_MAJOR_VERSION	3
+#define	PLUGIN_MINOR_VERSION	0
+#define	PLUGIN_BUG_VERSION		0
+#define	PLUGIN_STAGE_VERSION	PF_Stage_BETA
 #define	PLUGIN_BUILD_VERSION	1
 
 /* RESOURCE_VERSION =
@@ -116,6 +116,50 @@ enum {
 	XFER_MODE_DISK,
 	SECOND_LAYER_DISK,
 	RANDOM_DISK,
+	// Parameter indices 0..29 are the 2.5.x layout. New controls are append-only;
+	// their explicit numbers are also their project stream IDs.
+	KT_ENABLE = 30,
+	KT_LIFE_GROUP = 31,
+	KT_ALPHA = 32,
+	KT_FADE_IN = 33,
+	KT_FADE_OUT = 34,
+	KT_LIFE = 35,
+	KT_STAGGER = 36,
+	KT_PLAY = 37,
+	KT_CLIP = 38,
+	KT_LIFE_END = 39,
+	KT_RAND_GROUP = 40,
+	KT_SEED = 41,
+	KT_JITTER_X = 42,
+	KT_JITTER_Y = 43,
+	KT_JITTER_ANGLE = 44,
+	KT_JITTER_SCALE = 45,
+	KT_JITTER_RATE = 46,
+	KT_RAND_END = 47,
+	KT_POOL_GROUP = 48,
+	KT_POOL = 49,
+	KT_LAYER_3 = 50,
+	KT_LAYER_4 = 51,
+	KT_LAYER_5 = 52,
+	KT_LAYER_6 = 53,
+	KT_POOL_END = 54,
+	KT_LAYOUT_GROUP = 55,
+	KT_LAYOUT = 56,
+	KT_SLOTS = 57,
+	KT_SPACING_X = 58,
+	KT_SPACING_Y = 59,
+	KT_RADIUS = 60,
+	KT_PHASE = 61,
+	KT_GROWTH = 62,
+	KT_MASK = 63,
+	KT_LAYOUT_END = 64,
+	KT_STATUS_GROUP = 65,
+	KT_ROUTE = 66,
+	KT_REASON = 67,
+	KT_ACTIVE = 68,
+	KT_REUSE = 69,
+	KT_REFRESH = 70,
+	KT_STATUS_END = 71,
 	SKELETON_NUM_PARAMS
 };
 

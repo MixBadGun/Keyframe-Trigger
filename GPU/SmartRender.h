@@ -34,8 +34,15 @@ static PF_Err setup(PF_InData* in, PF_OutData* out, PF_GPUDeviceSetupExtra* extr
     return PF_Err_NONE;
 }
 
-static PF_Err setdown(PF_GPUDeviceSetdownExtra* extra) {
-    delete static_cast<Device*>(extra->input->gpu_data);
+static PF_Err setdown(PF_InData* in, PF_GPUDeviceSetdownExtra* extra) {
+    auto* device = static_cast<Device*>(extra->input->gpu_data);
+    if (!device) return PF_Err_NONE;
+    Suite<PF_GPUDeviceSuite1> gpu(in,kPFGPUDeviceSuite,kPFGPUDeviceSuiteVersion1);
+    {
+        Context scope(device->api,device->context);
+        if (gpu && scope.valid) device->cache.clear(in,gpu,device->index);
+    }
+    delete device;
     return PF_Err_NONE;
 }
 
@@ -58,6 +65,7 @@ static bool pack(const Draw& draw, const PF_Rect& bounds, Op& op) {
     op.left = bounds.left; op.top = bounds.top;
     op.right = bounds.right; op.bottom = bounds.bottom;
     op.repeats = draw.repeats;
+    op.opacity = draw.opacity;
     return true;
 }
 
@@ -94,14 +102,17 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
     // AE supplies GPU_BGRA128 worlds even for lower-depth requests. Leave
     // integer conversion to the host; never reinterpret a CPU world as float4.
     const auto mode = gpuMode(plan.xfer);
-    if (input.what_gpu != PF_GPU_Framework_CUDA || !dev || dev->disabled ||
-        input.device_index != dev->index ||
-        (input.bitdepth != 8 && input.bitdepth != 16 && input.bitdepth != 32) ||
-        mode == Blend::Unsupported || (mode != Blend::Front && !dev->blendKernel) ||
+    const auto decline = [&](const char* why) { plan.status.reason = why; return false; };
+    if (input.what_gpu != PF_GPU_Framework_CUDA || !dev) return decline("No CUDA device");
+    if (dev->disabled || input.device_index != dev->index) return decline("Device unavailable");
+    if (mode == Blend::Unsupported) return decline("CPU blend mode");
+    if (mode != Blend::Front && !dev->blendKernel) return decline("Missing blend kernel");
+    if ((input.bitdepth != 8 && input.bitdepth != 16 && input.bitdepth != 32) ||
         input.output_request.channel_mask != PF_ChannelMask_ARGB ||
         input.output_request.field != PF_Field_FRAME || in->field != PF_Field_FRAME ||
-        in->quality != PF_Quality_HI || plan.draws.empty() ||
-        plan.draws.size() > maxOps) return false;
+        in->quality != PF_Quality_HI) return decline("Field / channels / quality");
+    if (plan.draws.empty()) return decline("Empty request");
+    if (plan.draws.size() > maxOps) return decline("Draw limit");
 
     // Limit outstanding input worlds for large layers. This is a nominal
     // footprint bound (row padding and the host's own caches are separate).
@@ -111,7 +122,7 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
         const auto& r = plan.sources[draw.source].result;
         const double bytes = (double(r.right) - r.left) * (double(r.bottom) - r.top) * 16;
         while (slots && slots * bytes > budget) --slots;
-        if (!slots) return false;
+        if (!slots) return decline("Input memory budget");
     }
     std::vector<Prepared> ops;
     ops.reserve(plan.draws.size());
@@ -126,7 +137,7 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
         const auto& result = plan.sources[draw.source].result;
         const auto box = ClipRect(input.output_request.rect,
             MapRect(result, draw.matrix, PixelTranslation(draw.matrix) ? 0 : 1));
-        if (!HasArea(box) || !pack(draw, box, p.op)) return false;
+        if (!HasArea(box) || !pack(draw, box, p.op)) return decline("Transform range");
         int slot = slots;
         for (int j = 0; j < slots; ++j) {
             if (held[j] == draw.source) { slot = j; break; }
@@ -143,14 +154,14 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
                 }
             }
             if (slot == slots) slot = available;
-            if (slot == slots) return false; // Too many interleaved source lifetimes.
+            if (slot == slots) return decline("Live input limit"); // Too many interleaved source lifetimes.
         }
         p.slot = slot;
         held[slot] = draw.source;
         // Split large identical runs instead of forcing thousands of CPU
         // transforms. Keep the same source checked out across these chunks.
         for (int left = draw.repeats; left > 0; left -= maxBlends) {
-            if (ops.size() == maxOps) return false;
+            if (ops.size() == maxOps) return decline("Batch limit");
             p.op.repeats = (std::min)(left, maxBlends);
             if (p.flush) count = blends = 0;
             ops.push_back(p);
@@ -158,6 +169,11 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
             blends += p.op.repeats;
             p.flush = true;
         }
+    }
+    plan.status.reason = "AE selected CPU";
+    if (dev->api.copy && plan.id && plan.sources.size() > 1) {
+        AEGP_SuiteHandler suites(in->pica_basicP);
+        plan.cacheable = kt::state(in,suites,PF_ParamIndex_CHECK_ALL,plan.inputStamp);
     }
     plan.gpuBlend = mode;
     plan.gpu.swap(ops);
@@ -202,7 +218,11 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
         dev->disabled = true;
         return PF_Err_BAD_CALLBACK_PARAM;
     }
+    AEGP_SuiteHandler suites(in->pica_basicP);
+    size_t hits = 0;
+    bool direct = false, tiled = false;
     struct Slot {
+        int ticket;
         A_long id;
         size_t last;
         Image image;
@@ -226,14 +246,17 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
             // AE can immediately reuse a checked-in buffer. Batches that
             // retain their inputs stay asynchronous on the same host stream.
             if (pending) wait();
-            const PF_Err result = extra->cb->checkin_layer_pixels(ref, s.id);
+            const PF_Err result = s.ticket > 0 ? PF_Err_NONE : extra->cb->checkin_layer_pixels(ref, s.id);
             if (!err) err = result;
-            s.id = 0;
+            dev->cache.finish(s.ticket,!err);
+            s = Slot{};
         }
     };
     auto flush = [&]() {
         if (dev->submit(batch, stream)) {
             pending = true;
+            direct |= batch.dense != 0;
+            tiled |= batch.dense == 0;
         } else {
             // A GPU callback has no CPU buffers. Never dereference a device
             // pointer on the CPU or report a partial frame as successful.
@@ -253,14 +276,36 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
         const auto source = plan->draws[p.drawIndex].source;
         auto& s = held[p.slot];
         if (!s.id) {
-            PF_EffectWorld* src = nullptr;
             const A_long id = CheckoutId(source);
-            err = extra->cb->checkout_layer_pixels(ref, id, &src);
-            if (err) break;
-            s.id = id;
-            s.last = plan->sources[source].lastDraw;
-            err = image(in, gpu, worlds, src, dev->index, s.image);
-            if (err) { dev->disabled = true; break; }
+            const auto& src = plan->sources[source];
+            // AE requires a real first checkout before checkout_output.
+            // Only repeatedly requested later inputs are admitted.
+            bool admit = false;
+            FrameKey key{};
+            if (i && plan->cacheable) {
+                key = {plan->id,src.layer,src.time,in->time_step,input.bitdepth,in->width,in->height,
+                       in->time_scale,src.request,src.result,
+                       double(in->downsample_x.num)/in->downsample_x.den,
+                       double(in->downsample_y.num)/in->downsample_y.den,
+                       double(in->pixel_aspect_ratio.num)/in->pixel_aspect_ratio.den};
+                s.ticket = dev->cache.find(in,suites,key,plan->inputStamp,s.image,admit);
+            }
+            if (s.ticket > 0) {
+                ++hits;
+                s.id = id;
+            } else {
+                PF_EffectWorld* world = nullptr;
+                err = extra->cb->checkout_layer_pixels(ref,id,&world);
+                if (err) break;
+                s.id = id;
+                err = image(in,gpu,worlds,world,dev->index,s.image);
+                if (err) { dev->disabled = true; break; }
+                if (admit) {
+                    s.ticket = dev->cache.stage(in,gpu,dev->index,key,plan->inputStamp,s.image,stream,dev->api.copy);
+                    if (s.ticket) pending = true;
+                }
+            }
+            s.last = src.lastDraw;
         }
         if (!i) {
             PF_EffectWorld* dst = nullptr;
@@ -281,6 +326,8 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
     if (!err) flush();
     wait();
     release(plan->draws.size());
+    Publish(*plan, "CUDA", err ? "Aborted / GPU error" :
+        (direct ? (tiled ? "Adaptive" : "Fused") : "Tiled"), hits);
     return err;
 }
 }
