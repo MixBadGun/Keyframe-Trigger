@@ -20,7 +20,9 @@ cpp = source("KTrigger.cpp")
 # Use the real parameter indices, math, planner, frame setup and both render paths.
 code = header[header.index("enum {"):header.index('extern "C"')]
 code += source("KTrigger_Func.cpp").replace('#include "KTrigger.h"', '')
-code += cpp[cpp.index("struct Source {"):cpp.index('extern "C" DllExport')]
+# Include the actual popup-to-transfer table, not a mock numeric mapping.
+table = cpp.rindex("typedef struct {", 0, cpp.index("} XferTable;"))
+code += cpp[table:cpp.index('extern "C" DllExport')]
 if "--cuda" in sys.argv:
     # Exercise the actual selector switch, not just the individual handlers.
     code += cpp[cpp.rindex("PF_Err\nEffectMain("):]

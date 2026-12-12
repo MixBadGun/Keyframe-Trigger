@@ -61,6 +61,26 @@ static bool pack(const Draw& draw, const PF_Rect& bounds, Op& op) {
     return true;
 }
 
+// Never infer a CUDA mode from an enum offset. The popup includes a separator,
+// and several SDK transfer IDs are non-contiguous or have legacy variants.
+static Blend gpuMode(A_long popup) {
+    if (popup < 1 || popup > 21) return Blend::Unsupported;
+    switch (GetXferMode(popup)) {
+        case PF_Xfer_IN_FRONT:   return Blend::Front;
+        case PF_Xfer_BEHIND:     return Blend::Behind;
+        case PF_Xfer_ADD:        return Blend::Add;
+        case PF_Xfer_MULTIPLY:   return Blend::Multiply;
+        case PF_Xfer_SCREEN:     return Blend::Screen;
+        case PF_Xfer_OVERLAY:    return Blend::Overlay;
+        case PF_Xfer_HARD_LIGHT: return Blend::HardLight;
+        case PF_Xfer_DARKEN:     return Blend::Darken;
+        case PF_Xfer_LIGHTEN:    return Blend::Lighten;
+        case PF_Xfer_EXCLUSION:  return Blend::Exclusion;
+        case PF_Xfer_SUBTRACT:   return Blend::Subtract;
+        default:                 return Blend::Unsupported;
+    }
+}
+
 constexpr int maxLive = 4;
 constexpr int maxBlends = 256;
 constexpr size_t maxOps = 4096;
@@ -70,11 +90,17 @@ constexpr size_t maxOps = 4096;
 static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
     const auto& input = *extra->input;
     const auto* dev = static_cast<const Device*>(input.gpu_data);
+    // The requested depth and the device pixel layout are different contracts.
+    // AE supplies GPU_BGRA128 worlds even for lower-depth requests. Leave
+    // integer conversion to the host; never reinterpret a CPU world as float4.
+    const auto mode = gpuMode(plan.xfer);
     if (input.what_gpu != PF_GPU_Framework_CUDA || !dev || dev->disabled ||
-        input.device_index != dev->index || input.bitdepth != 32 ||
+        input.device_index != dev->index ||
+        (input.bitdepth != 8 && input.bitdepth != 16 && input.bitdepth != 32) ||
+        mode == Blend::Unsupported || (mode != Blend::Front && !dev->blendKernel) ||
         input.output_request.channel_mask != PF_ChannelMask_ARGB ||
         input.output_request.field != PF_Field_FRAME || in->field != PF_Field_FRAME ||
-        in->quality != PF_Quality_HI || plan.xfer != 1 || plan.draws.empty() ||
+        in->quality != PF_Quality_HI || plan.draws.empty() ||
         plan.draws.size() > maxOps) return false;
 
     // Limit outstanding input worlds for large layers. This is a nominal
@@ -133,6 +159,7 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
             p.flush = true;
         }
     }
+    plan.gpuBlend = mode;
     plan.gpu.swap(ops);
     return true;
 }
@@ -182,6 +209,7 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
     } held[maxLive]{};
     Batch batch{};
     batch.first = 1;
+    batch.mode = plan->gpuBlend;
     PF_Err err = PF_Err_NONE;
     const auto stream = static_cast<CUstream>(info.command_queuePV);
     bool pending = false;

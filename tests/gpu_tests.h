@@ -15,15 +15,62 @@ void checked(CUresult result) {
 
 using Float4 = std::array<float, 4>;
 
+// Reference uses straight colors and explicit coverage regions instead of
+// the division-free premultiplied expressions in the device kernel.
+double straightBlend(int id, double s, double d) {
+    switch (id) {
+        case 1: return s;
+        case 2: return d;
+        case 5: return s + d;
+        case 6: return s * d;
+        case 7: return 1 - (1-s)*(1-d);
+        case 8: return d <= .5 ? 2*s*d : 1 - 2*(1-s)*(1-d);
+        case 10: return s <= .5 ? 2*s*d : 1 - 2*(1-s)*(1-d);
+        case 11: return std::min(s,d);
+        case 12: return std::max(s,d);
+        case 19: return s*(1-d) + d*(1-s);
+        case 20: return d - s;
+        default: std::abort();
+    }
+}
+
+void reference(int id, const double* p, double* dst) {
+    const double sa = p[3], da = dst[3];
+    for (int c = 0; c < 3; ++c) {
+        const double mixed = sa && da ? straightBlend(id, p[c]/sa, dst[c]/da) : 0;
+        dst[c] = (1-da)*p[c] + (1-sa)*dst[c] + sa*da*mixed;
+    }
+    dst[3] = sa + da - sa*da;
+}
+
+int codeValue(double value, int levels) {
+    return int(std::round(std::min(1., std::max(0., value)) * levels));
+}
+
+int levelsFor(int bpc) { return bpc == 8 ? 255 : bpc == 16 ? 32768 : 0; }
+
 struct DevicePixels {
     std::vector<Float4> cpu;
     CUdeviceptr device{};
-    DevicePixels(int seed, PF_EffectWorld& w, int x, int y, int width, int height, int pitch)
+    DevicePixels(int seed, PF_EffectWorld& w, int x, int y, int width, int height, int pitch, int bpc = 0)
         : cpu(pitch * height, Float4{{-9, -9, -9, -9}}) {
         if (seed) {
             for (int j = 0; j < height; ++j) for (int i = 0; i < width; ++i) {
                 float a = ((seed + 7*i + 3*j)%17) / 16.f;
-                cpu[j*pitch+i] = {{-a*.25f, a*seed*.07f, a*i*.04f, a}};
+                auto& pixel = cpu[j*pitch+i];
+                pixel = {{-a*.25f, a*seed*.07f, a*i*.04f, a}};
+                if (bpc) {
+                    // Transparent edges, half-gray branches, black and white,
+                    // independent channels, plus negative and HDR floats.
+                    for (int c = 0; c < 3; ++c) {
+                        float v = ((i*(c+1) + 3*j + seed*(c+3))%25) / 24.f;
+                        if (bpc == 32 && c == 0) v = 1.25f*v - .125f;
+                        pixel[c] = a*v;
+                    }
+                    const int levels = levelsFor(bpc);
+                    if (levels)
+                        for (float& v : pixel) v = float(codeValue(v, levels))/levels;
+                }
             }
         }
         checked(cuMemAlloc(&device, bytes()));
@@ -45,11 +92,17 @@ void rejected(Request req) {
     host.output.rowbytes = 64*16;
     host.draws.clear();
     assert(!EffectMain(PF_Cmd_SMART_RENDER, &in, nullptr, nullptr, nullptr, &cpu) && !host.draws.empty() && host.live.empty());
+    assert(host.lastXfer == GetXferMode(host.mode));
     out.delete_pre_render_data_func(out.pre_render_data);
     host.requests.clear();
 }
 
-void compareGpu(Request req, const char* name, bool fail = false) {
+struct Comparison {
+    double maxError = 0;
+    int maxCodes = 0;
+};
+
+Comparison compareGpu(Request req, const char* name, bool fail = false, bool palette = false) {
     Result result{};
     PF_PreRenderExtra pre{&req, &result, &host};
     assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
@@ -61,7 +114,7 @@ void compareGpu(Request req, const char* name, bool fail = false) {
     DevicePixels out(0, host.output, r.left, r.top, width, height, pitch);
     std::vector<std::unique_ptr<DevicePixels>> frames;
     for (size_t i = 0; i < plan.sources.size(); ++i) {
-        frames.emplace_back(new DevicePixels(int(i+1), host.worlds[CheckoutId(i)], 1, 2, 63, 62, 66));
+        frames.emplace_back(new DevicePixels(int(i+1), host.worlds[CheckoutId(i)], 1, 2, 63, 62, 66, palette ? req.bitdepth : 0));
     }
     PF_SmartRenderExtra render{&req, &host};
     if (fail) host.failCheckout = CheckoutId(2);
@@ -70,11 +123,12 @@ void compareGpu(Request req, const char* name, bool fail = false) {
     if (fail || host.cancelAfterInputs >= 0) {
         assert(err == (fail ? 73 : 93));
         result.delete_pre_render_data_func(result.pre_render_data);
-        return;
+        return {};
     }
     assert(!err && host.pixelCalls == int(frames.size()));
     checked(cuMemcpyDtoH(out.cpu.data(), out.device, out.bytes()));
-    double maxError = 0;
+    Comparison error;
+    const int levels = levelsFor(req.bitdepth);
     for (int row = 0; row < height; ++row) for (int col = 0; col < pitch; ++col) {
         const auto& actual = out.cpu[row*pitch+col];
         if (col >= width) {
@@ -98,24 +152,53 @@ void compareGpu(Request req, const char* name, bool fail = false) {
                     for (int c = 0; c < 4; ++c) p[c] += w*src[c];
                 }
             }
-            for (int n = 0; n < d.repeats; ++n)
-                for (int c = 0; c < 4; ++c) dst[c] = p[c]+(1-p[3])*dst[c];
+            for (int n = 0; n < d.repeats; ++n) reference(host.mode, p, dst);
         }
         for (int c = 0; c < 4; ++c) {
             assert(std::isfinite(actual[c]));
-            maxError = std::max(maxError, std::abs(actual[c]-dst[c]));
+            error.maxError = std::max(error.maxError, std::abs(actual[c]-dst[c]));
+            if (levels) error.maxCodes = std::max(error.maxCodes,
+                std::abs(codeValue(actual[c], levels) - codeValue(dst[c], levels)));
         }
     }
-    printf("%s: %zu ops, %d inputs, peak %zu, max error %.8g\n", name, plan.gpu.size(),
-           host.pixelCalls, host.peak, maxError);
-    assert(maxError < 1e-5);
+    if (!palette || error.maxError >= 1e-5 || error.maxCodes > 1)
+        printf("%s (mode %d, %d bpc): %zu ops, %d inputs, peak %zu, max error %.8g\n",
+               name, host.mode, req.bitdepth, plan.gpu.size(), host.pixelCalls, host.peak, error.maxError);
+    assert(error.maxError < 1e-5 && error.maxCodes <= 1);
     result.delete_pre_render_data_func(result.pre_render_data);
+    return error;
+}
+
+void blendMatrix(Request req) {
+    for (int bpc : {8, 16, 32}) {
+        req.bitdepth = bpc;
+        Comparison worst;
+        for (int id : {1, 2, 5, 6, 7, 8, 10, 11, 12, 19, 20}) {
+            host = Host{};
+            host.mode = id;
+            host.sequence = 1; host.copies = 2;
+            host.keys = {0, 3, 9, 15, 20, 26};
+            host.scalePercent = 97.5;
+            auto error = compareGpu(req, "Blend matrix", false, true);
+            worst.maxError = std::max(worst.maxError, error.maxError);
+            worst.maxCodes = std::max(worst.maxCodes, error.maxCodes);
+        }
+        // Unsupported transfers must still reach AE, with their original IDs.
+        for (int id : {3, 4, 9, 13, 14, 15, 16, 17, 18, 21, 22}) {
+            host = Host{};
+            host.mode = id;
+            rejected(req);
+        }
+        printf("%d bpc: 11 modes, max float error %.8g, max integer code delta %d\n",
+               bpc, worst.maxError, worst.maxCodes);
+    }
 }
 
 #ifdef KT_BENCHMARK
 // Real device timings for the integrated callback, excluding setup and test uploads.
-void benchmark(Request req, const char* label, int w, int h, int copies, int sequence) {
+void benchmark(Request req, const char* label, int w, int h, int copies, int sequence, int mode = 1) {
     host = Host{};
+    host.mode = mode;
     host.copies = copies;
     host.sequence = sequence;
     host.content = host.maxBounds = {0, 0, w, h};
@@ -124,7 +207,7 @@ void benchmark(Request req, const char* label, int w, int h, int copies, int seq
     host.centerX = w/2;
     host.centerY = h/2;
     req.output_request.rect = {0, 0, 3840, 2160};
-    DevicePixels src(1, host.world, 0, 0, w, h, w);
+    DevicePixels src(1, host.world, 0, 0, w, h, w, req.bitdepth == 32 ? 0 : req.bitdepth);
     DevicePixels dst(0, host.output, 0, 0, 3840, 2160, 3840);
     Result result{};
     PF_PreRenderExtra pre{&req, &result, &host};
@@ -177,13 +260,18 @@ void testCuda() {
     Request req{{{3, 5, 54, 50}}, 32, nullptr, state.gpu_data, PF_GPU_Framework_CUDA, 0};
     host = Host{};
     auto other = req;
-    other.bitdepth = 16; rejected(other);
-    other.bitdepth = 8; rejected(other);
+    other.bitdepth = 12; rejected(other);
     other = req; other.what_gpu = 1; rejected(other);
     other = req; other.gpu_data = nullptr; rejected(other);
     other = req; other.output_request.field = 1; rejected(other);
     other = req; other.output_request.channel_mask = PF_ChannelMask_ALPHA; rejected(other);
+    blendMatrix(req);
+    host = Host{};
+    auto* device = static_cast<ktcuda::Device*>(state.gpu_data);
+    const auto saved = device->blendKernel;
+    device->blendKernel = nullptr;
     host.mode = 5; rejected(req);
+    device->blendKernel = saved;
     host = Host{};
     host.sequence = 1; host.copies = host.limit = 300;
     compareGpu(req, "Long repeat split");
@@ -224,6 +312,11 @@ void testCuda() {
     benchmark(req, "100 small sprites", 128, 96, 100, 100);
     benchmark(req, "24 rotated full frames", 3840, 2160, 24, 24);
     benchmark(req, "100 repeats", 3840, 2160, 100, 1);
+    auto low = req;
+    low.bitdepth = 8;
+    benchmark(low, "8 bpc Add, 100 small sprites", 128, 96, 100, 100, 5);
+    low.bitdepth = 16;
+    benchmark(low, "16 bpc Screen, 24 full frames", 3840, 2160, 24, 24, 7);
 #endif
     host = Host{};
     host.world.rowbytes = 17;

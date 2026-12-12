@@ -18,7 +18,14 @@ using PF_FpLong = double;
 using PF_Handle = void**;
 constexpr int PF_Err_NONE = 0, PF_Err_OUT_OF_MEMORY = 4, PF_Err_BAD_CALLBACK_PARAM = 516;
 constexpr int PF_ChannelMask_ALPHA = 1, PF_ChannelMask_ARGB = 15;
-constexpr int PF_Xfer_IN_FRONT = 2;
+// SDK enum values are intentionally distinct from the one-based menu.
+enum {
+    PF_Xfer_BEHIND = 1, PF_Xfer_IN_FRONT, PF_Xfer_DISSOLVE, PF_Xfer_ADD, PF_Xfer_MULTIPLY,
+    PF_Xfer_SCREEN, PF_Xfer_OVERLAY, PF_Xfer_SOFT_LIGHT, PF_Xfer_HARD_LIGHT, PF_Xfer_DARKEN,
+    PF_Xfer_LIGHTEN, PF_Xfer_DIFFERENCE, PF_Xfer_HUE, PF_Xfer_SATURATION, PF_Xfer_COLOR,
+    PF_Xfer_LUMINOSITY, PF_Xfer_ALPHA_ADD = 22, PF_Xfer_EXCLUSION = 25, PF_Xfer_SUBTRACT = 37,
+    PF_Xfer_DIVIDE
+};
 constexpr int TRUE = 1, PF_Field_FRAME = 0, PF_MAX_CHAN16 = 32768;
 constexpr double PF_PI = 3.141592653589793;
 struct PF_FloatMatrix { double mat[3][3]; };
@@ -90,7 +97,7 @@ struct Host {
     bool second = false, frozen = false, flip = false, control = false, pingpong = false;
     int sequence = 10, offset = 0, timeScale = 30, failParam = -1, failDraw = 0;
     int abortAfter = -1, transformPixels = 0;
-    int mode = 1, lastMask = 0;
+    int mode = 1, lastMask = 0, lastXfer = -1;
     double scalePercent = 100, angle = 0;
     int centerX = 0, centerY = 0;
     bool solid = false;
@@ -101,6 +108,7 @@ struct Host {
     std::vector<PF_FloatMatrix> draws;
     std::map<int, PF_Rect> requests;
     std::set<int> live;
+    int firstPixelId = -1;
     PF_EffectWorld world{buffer, 64, 64, 256, 0, 0, {0, 0, 64, 64}};
     PF_EffectWorld output = world;
 #ifdef KTRIGGER_CUDA
@@ -150,6 +158,7 @@ struct Host {
         if (id == failCheckout) return 73;
 #endif
         assert(requests.count(id) && live.insert(id).second);
+        if (!pixelCalls) firstPixelId = id;
         ++pixelCalls;
         *w = &world;
 #ifdef KTRIGGER_CUDA
@@ -160,9 +169,10 @@ struct Host {
     }
     int checkin_layer_pixels(int, int id) { assert(live.erase(id)); return 0; }
     int checkout_output(int, PF_EffectWorld** w) { assert(!live.empty()); *w = &output; return 0; }
-    int transform_world(int, int, int, int, PF_EffectWorld*, PF_CompositeMode*, void*,
+    int transform_world(int, int, int, int, PF_EffectWorld*, PF_CompositeMode* blend, void*,
                         PF_FloatMatrix* m, int, bool, PF_Rect* r, PF_EffectWorld* dst) {
         assert(r->left >= 0 && r->top >= 0 && r->right <= dst->width && r->bottom <= dst->height);
+        lastXfer = blend->xfer;
         transformPixels += (r->right-r->left) * (r->bottom-r->top);
         draws.push_back(*m);
         return int(draws.size()) == failDraw ? 71 : 0;
@@ -173,7 +183,6 @@ struct AEGP_SuiteHandler {
     Host* ParamUtilsSuite3() { return &host; }
     Host* HandleSuite1() { return &host; }
 };
-int GetXferMode(int i) { return i == 1 ? PF_Xfer_IN_FRONT : 0; }
 #define PF_CHECKOUT_PARAM(in,id,t,dt,scale,p) (in)->utils->checkout(id,t,p)
 #define PF_CHECKIN_PARAM(in,p) (in)->utils->checkin(p)
 #ifdef KTRIGGER_CUDA
@@ -433,8 +442,26 @@ void opaqueStack() {
         }
     }
     printf("90 layers (opaque front): %d pixel checkout, %zu transforms\n", host.pixelCalls, host.draws.size());
+    host = Host{};
+    for (int t = 1; t < 90; ++t) host.keys.push_back(t);
+    host.solidTime = 89; // First draw: oldest live trigger.
+    host.mode = 2;
+    renderStack({{{0, 0, 64, 64}}, 8}, true);
+    assert(host.pixelCalls == 1 && host.firstPixelId == CheckoutId(0));
+    printf("90 layers (opaque behind): %d pixel checkout\n", host.pixelCalls);
+
     in.current_time = 30;
     Request full{{{0, 0, 64, 64}}, 8};
+    host = Host{};
+    host.keys = {0, 10, 30}; host.mode = 2;
+    host.solidTime = 0; // An opaque last draw must not discard earlier ones.
+    renderStack(full, false);
+    assert(host.pixelCalls == 3 && host.firstPixelId == CheckoutId(0));
+    host = Host{};
+    host.keys = {0, 10, 30}; host.mode = 2; host.solid = true; host.offset = 10;
+    renderStack({{{0, 0, 84, 64}}, 8}, false);
+    assert(host.pixelCalls == 3); // Partially overlapping, each contributes.
+
     for (int variant = 0; variant < 5; ++variant) {
         host = Host{};
         host.keys = {0, 10, 30}; host.solid = true;

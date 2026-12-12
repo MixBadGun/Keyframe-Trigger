@@ -36,9 +36,18 @@ set "AE_PLUGIN_BUILD_DIR=%CD%\Win\x64\preview"
 msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:KTriggerCUDA=true /m
 ```
 
-CUDA 版输出 `KeyframeTrigger-CUDA.aex`。构建需要 Python 3、Windows AE SDK 和 CUDA Toolkit；运行时按需加载 NVIDIA 驱动。AE 提供 CUDA、32 bpc、高质量、全通道非分场画面，且使用「向前覆盖」时可启用加速。其他模式、设备不兼容或计划超出安全范围时，自动交给 CPU。[完整编译、回退条件与验收步骤](tests/AE.md)
+CUDA 版输出 `KeyframeTrigger-CUDA.aex`。构建需要 Python 3、Windows AE SDK 和 CUDA Toolkit；运行时按需加载 NVIDIA 驱动。
 
-CPU is the default. Use `/p:KTriggerCUDA=true` for the optional Windows x64 CUDA build with CPU fallback. Install one variant only. GPU rendering targets 32-bpc, high-quality, full-channel progressive frames in Normal (in front) mode.
+**8 / 16 / 32 bpc** 均可请求 CUDA。需要 AE 提供 CUDA 浮点缓冲、高质量、全通道、非分场渲染。项目位深和设备像素格式是两回事：内核按 `PF_PixelFormat_GPU_BGRA128` 采样，位深转换由宿主处理。AE 未提供 GPU 渲染、模式不支持或超过资源预算时走 CPU。
+
+| 路径 | 混合模式（沿用原菜单） |
+|---|---|
+| CUDA 或 CPU | 向前覆盖、向后覆盖、相加、相乘、屏幕、叠加、强光、变暗、变亮、排除、相减 |
+| CPU | 溶解、柔光、差异、色相、饱和度、颜色、发光度、Alpha 添加、相除 |
+
+[完整编译、回退条件与验收步骤](tests/AE.md)
+
+CPU is the default. Use `/p:KTriggerCUDA=true` for the optional Windows x64 CUDA build with CPU fallback. Install one variant only. With high-quality, full-channel progressive CUDA float worlds, 8/16/32-bpc requests can use Foreground Over, Background Over, Add, Multiply, Screen, Overlay, Hard Light, Darken, Lighten, Exclusion and Subtract. Other transfers stay on CPU.
 
 ## Windows x64 在线编译 / GitHub Actions
 

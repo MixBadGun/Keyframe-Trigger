@@ -31,9 +31,41 @@ __device__ float4 sample(const Op& op, int x, int y) {
                 mix4(pixel(op.src, i, j+1), pixel(op.src, i+1, j+1), dx), dy);
 }
 
+// Separable blends in premultiplied form. For source s and backdrop d:
+//   s*(1-da) + d*(1-sa) + sa*da*B(s/sa,d/da).
+// Folding the alpha product into B avoids divisions near transparent edges.
+// Do not clip 32-bpc highlights or negative values between draws.
+__device__ __forceinline__ float channel(Blend mode, float s, float d, float sa, float da) {
+    const float outside = s*(1.f-da) + d*(1.f-sa);
+    switch (mode) {
+        case Blend::Behind:    return d + s*(1.f-da);
+        case Blend::Add:       return s + d;
+        case Blend::Multiply:  return outside + s*d;
+        case Blend::Screen:    return s + d - s*d;
+        case Blend::Darken:    return outside + fminf(s*da, d*sa);
+        case Blend::Lighten:   return outside + fmaxf(s*da, d*sa);
+        case Blend::Exclusion: return s + d - 2.f*s*d;
+        case Blend::Subtract:  return d + s*(1.f - 2.f*da);
+        case Blend::Overlay:
+        case Blend::HardLight: {
+            const bool multiply = mode == Blend::Overlay ? 2.f*d <= da : 2.f*s <= sa;
+            return outside + (multiply ? 2.f*s*d : sa*da - 2.f*(sa-s)*(da-d));
+        }
+        default: return d; // Unsupported modes never pass host preflight.
+    }
+}
+
+__device__ __forceinline__ float4 blend(Blend mode, float4 s, float4 d) {
+    return make_float4(channel(mode, s.x, d.x, s.w, d.w),
+                       channel(mode, s.y, d.y, s.w, d.w),
+                       channel(mode, s.z, d.z, s.w, d.w),
+                       s.w + (1.f-s.w)*d.w);
+}
+
 // One warp builds a 32-bit ordered draw list per tile. No CPU bin construction,
 // index upload or atomics. All threads participate before partial-tile exits.
-extern "C" __global__ void ktComposite(const __grid_constant__ Batch batch) {
+template<bool front>
+__device__ __forceinline__ void composite(const Batch& batch) {
     const int bx = batch.startX + int(blockIdx.x)*tile + batch.dst.x;
     const int by = batch.startY + int(blockIdx.y)*tile + batch.dst.y;
     __shared__ unsigned mask;
@@ -58,12 +90,26 @@ extern "C" __global__ void ktComposite(const __grid_constant__ Batch batch) {
         const Op& op = batch.ops[__ffs(bits)-1];
         bits &= bits - 1;
         if (x < op.left || y < op.top || x >= op.right || y >= op.bottom) continue;
+        if (!front && batch.mode == Blend::Behind && acc.w == 1.f) break;
         const float4 p = sample(op, x, y);
-        const float t = 1.f-p.w;
-        acc = make_float4(p.x + t*acc.x, p.y + t*acc.y, p.z + t*acc.z, p.w + t*acc.w);
-        for (int n = 1; n < op.repeats; ++n)
+        if (front) {
+            const float t = 1.f-p.w;
             acc = make_float4(p.x + t*acc.x, p.y + t*acc.y, p.z + t*acc.z, p.w + t*acc.w);
+            for (int n = 1; n < op.repeats; ++n)
+                acc = make_float4(p.x + t*acc.x, p.y + t*acc.y, p.z + t*acc.z, p.w + t*acc.w);
+        } else {
+            for (int n = 0; n < op.repeats; ++n)
+                acc = blend(batch.mode, p, acc);
+        }
     }
     dst = acc;
+}
+
+// Compile out the extended blend switch for the common foreground-over path.
+extern "C" __global__ void ktComposite(const __grid_constant__ Batch batch) {
+    composite<true>(batch);
+}
+extern "C" __global__ void ktBlend(const __grid_constant__ Batch batch) {
+    composite<false>(batch);
 }
 }

@@ -386,6 +386,7 @@ namespace ktcuda {
 struct LayerPack {
 #ifdef KTRIGGER_CUDA
 	std::vector<ktcuda::Prepared> gpu;
+	ktcuda::Blend gpuBlend = ktcuda::Blend::Unsupported;
 #endif
 	A_long xfer;
 	std::vector<Source> sources;
@@ -686,8 +687,9 @@ static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
 	if (!src || !src->data) return PF_Err_NONE;
 	PF_FloatMatrix matrix = draw.matrix;
 	PF_Rect input = {0, 0, src->width, src->height};
+	const auto transfer = GetXferMode(mode);
 	const bool direct = smartSource && in->field == PF_Field_FRAME &&
-		GetXferMode(mode) == PF_Xfer_IN_FRONT && PixelTranslation(matrix);
+		(transfer == PF_Xfer_IN_FRONT || transfer == PF_Xfer_BEHIND) && PixelTranslation(matrix);
 	if (smartSource) {
 		// The host may return a large backing buffer for a small non-empty
 		// result. Without resampling, only those source pixels can contribute.
@@ -711,7 +713,7 @@ static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
 		{0, 0, dst->width, dst->height});
 	if (!HasArea(rect)) return PF_Err_NONE;
 	PF_CompositeMode blend{};
-	blend.xfer = GetXferMode(mode);
+	blend.xfer = transfer;
 	blend.opacity = 255;
 	blend.opacitySu = PF_MAX_CHAN16;
 	for (A_long i = 0; i < draw.repeats; ++i) {
@@ -788,9 +790,11 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 	}
 
 	// max_result_rect must stay invariant across different requests for this frame.
-	const bool normalFrame = GetXferMode(plan->xfer) == PF_Xfer_IN_FRONT &&
+	const auto transfer = GetXferMode(plan->xfer);
+	const bool behind = transfer == PF_Xfer_BEHIND;
+	const bool canCover = (behind || transfer == PF_Xfer_IN_FRONT) &&
 		in_data->field == PF_Field_FRAME && extra->input->output_request.field == PF_Field_FRAME;
-	PF_Rect area{}, visible{};
+	PF_Rect area{}, visible{}, covered{};
 	size_t kept = 0;
 	for (const auto& draw : plan->draws) {
 		auto& src = plan->sources[draw.source];
@@ -802,10 +806,18 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 		if (!HasArea(tile) || !HasArea(src.result)) continue;
 		// Only the returned result_rect is guaranteed opaque, never the
 		// entire max_result_rect. Resampling can create translucent edges.
-		const bool opaque = normalFrame && src.solid && PixelTranslation(draw.matrix);
-		PF_Rect hit = ClipRect(tile, MapRect(src.result, draw.matrix, opaque ? 0 : 1));
+		const bool aligned = canCover && PixelTranslation(draw.matrix);
+		const bool opaque = aligned && src.solid;
+		PF_Rect hit = ClipRect(tile, MapRect(src.result, draw.matrix, aligned ? 0 : 1));
 		if (!HasArea(hit)) continue;
-		if (opaque && ContainsRect(hit, visible)) kept = 0;
+		if (behind) {
+			// Earlier opaque pixels hide later draws in Behind mode. Never
+			// union disjoint opaque rectangles: the gap may be transparent.
+			if (ContainsRect(covered, hit)) continue;
+			if (opaque && (!HasArea(covered) || ContainsRect(hit, covered))) covered = hit;
+		} else if (opaque && ContainsRect(hit, visible)) {
+			kept = 0;
+		}
 		UnionLRect(&hit, &visible);
 		src.lastDraw = kept;
 		plan->draws[kept] = draw;

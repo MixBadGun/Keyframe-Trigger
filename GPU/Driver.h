@@ -63,7 +63,7 @@ struct Device {
     A_u_long index = 0;
     CUcontext context = nullptr;
     CUmodule module = nullptr;
-    CUfunction kernel = nullptr;
+    CUfunction kernel = nullptr, blendKernel = nullptr;
     mutable std::atomic<bool> disabled{false};
 
     bool init(A_u_long deviceIndex, void* hostContext) {
@@ -72,8 +72,11 @@ struct Device {
         context = static_cast<CUcontext>(hostContext);
         if (!context && api.current(&context) != CUDA_SUCCESS) return false;
         Context scope(api, context);
-        return scope.valid && api.load(&module, kTriggerPtx) == CUDA_SUCCESS &&
-            api.function(&kernel, module, "ktComposite") == CUDA_SUCCESS;
+        if (!scope.valid || api.load(&module, kTriggerPtx) != CUDA_SUCCESS ||
+            api.function(&kernel, module, "ktComposite") != CUDA_SUCCESS) return false;
+        // An unavailable extended entry must not break the original over path.
+        if (api.function(&blendKernel, module, "ktBlend") != CUDA_SUCCESS) blendKernel = nullptr;
+        return true;
     }
 
     bool submit(Batch& batch, CUstream stream) const {
@@ -96,7 +99,8 @@ struct Device {
             if (width <= 0 || height <= 0) return true;
         }
         void* params[] = {&batch};
-        return api.launch(kernel, (width + tile-1)/tile, (height + tile-1)/tile,
+        const auto entry = batch.mode == Blend::Front ? kernel : blendKernel;
+        return api.launch(entry, (width + tile-1)/tile, (height + tile-1)/tile,
                           1, tile, tile, 1, 0, stream, params, nullptr) == CUDA_SUCCESS;
     }
 
