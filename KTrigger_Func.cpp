@@ -17,16 +17,21 @@ static PF_FpLong SequenceState(std::int64_t index, A_long count, bool reverse, b
 
 struct Transform {
 	PF_FpLong scale, singleScale, angle, dx, dy;
+
+	bool usesState() const {
+		return singleScale != 1 || angle != 0 || dx != 0 || dy != 0;
+	}
 };
 
 // Row vectors, pre-multiplied in the same order as the original 2.5.x transforms.
 static PF_FloatMatrix CloneMatrix(const Transform& tr, PF_FpLong state, bool flip,
 	PF_FpLong rotateScale, PF_FpLong anchorX, PF_FpLong anchorY)
 {
-	const PF_FpLong scale = tr.scale * std::pow(tr.singleScale, state);
+	const PF_FpLong scale = tr.singleScale == 1 ? tr.scale : tr.scale * std::pow(tr.singleScale, state);
 	const PF_FpLong sx = flip ? -scale : scale;
 	const PF_FpLong theta = tr.angle * state * (PF_PI / 180.0);
-	const PF_FpLong c = std::cos(theta), s = std::sin(theta);
+	const PF_FpLong c = theta == 0 ? 1 : std::cos(theta);
+	const PF_FpLong s = theta == 0 ? 0 : std::sin(theta);
 	PF_FloatMatrix matrix = {{
 		{c * sx * rotateScale, -s * scale * rotateScale, 0},
 		{s * sx * rotateScale,  c * scale * rotateScale, 0},
@@ -49,6 +54,18 @@ static PF_Rect ClipRect(const PF_Rect& a, const PF_Rect& b)
 	PF_Rect r = {(std::max)(a.left, b.left), (std::max)(a.top, b.top),
 		(std::min)(a.right, b.right), (std::min)(a.bottom, b.bottom)};
 	return HasArea(r) ? r : PF_Rect{};
+}
+
+static bool ContainsRect(const PF_Rect& outer, const PF_Rect& inner)
+{
+	return outer.left <= inner.left && outer.top <= inner.top &&
+		outer.right >= inner.right && outer.bottom >= inner.bottom;
+}
+
+static bool PixelTranslation(const PF_FloatMatrix& m)
+{
+	return m.mat[0][0] == 1 && m.mat[1][1] == 1 && m.mat[0][1] == 0 && m.mat[1][0] == 0 &&
+		m.mat[2][0] == std::trunc(m.mat[2][0]) && m.mat[2][1] == std::trunc(m.mat[2][1]);
 }
 
 static A_long PixelEdge(double value)

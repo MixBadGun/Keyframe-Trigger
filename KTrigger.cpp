@@ -359,6 +359,7 @@ struct Source {
 	A_long layer, time;
 	size_t lastDraw;
 	PF_Rect request, bounds, result;
+	bool solid;
 };
 
 struct Draw {
@@ -371,6 +372,7 @@ struct LayerPack {
 	A_long xfer;
 	std::vector<Source> sources;
 	std::vector<Draw> draws;
+	bool opaqueCopy = false;
 };
 
 struct Trigger {
@@ -474,7 +476,9 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 
 	// Record ranges backwards from the tail. Only flip and sequence position need
 	// the absolute index; otherwise no keys before the visible tail matter.
-	const bool needsHistory = flip || (!control && sequence != 1);
+	Transform tr{};
+	bool haveTransform = false;
+	bool needsHistory = flip || (!control && sequence != 1);
 	std::vector<Trigger> triggers;
 	std::int64_t total = 0;
 	for (A_long i = latest; i >= 0; --i) {
@@ -489,20 +493,27 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 		const auto age = now - time;
 		if (age > in->total_time || time < (std::numeric_limits<A_long>::min)()) break;
 		const bool active = static_cast<double>(age) / in->time_scale <= duration;
-		if (!active && !needsHistory) break;
+		// If no batch survived the time window, no sequence index can be visible.
+		if (!active && (triggers.empty() || !needsHistory)) break;
 		const A_long key = static_cast<A_long>(time);
 		const A_long copies = static_cast<A_long>(sample.slider(COUNT_DISK, key));
 		if (sample.err) return sample.err;
 		if (copies <= 0) continue;
 		if (active && total < limit) {
+			// Without frozen transforms, a neutral offset/angle/scale at this
+			// output time makes even a very long sequence independent of history.
+			if (needsHistory && !flip && !frozen && !haveTransform) {
+				tr = sample.transform(now);
+				if (sample.err) return sample.err;
+				haveTransform = true;
+				needsHistory = tr.usesState();
+			}
 			triggers.push_back({i, key, total, (std::min)(limit, total + copies)});
 		}
 		total += copies;
 		if (total >= limit && !needsHistory) break;
 	}
 
-	Transform tr{};
-	bool haveTransform = false;
 	std::map<std::pair<A_long, A_long>, size_t> sources;
 	std::map<A_long, bool> secondAt;
 	A_long probeId = 2;
@@ -555,7 +566,8 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 		size_t source = plan.sources.size();
 		// A constant state and no flip make every transform in the batch
 		// identical. Store it once, but preserve every blend operation.
-		const A_long repeats = needsHistory ? 1 : static_cast<A_long>(key.end - key.first);
+		const bool identical = !needsHistory || (!flip && !tr.usesState());
+		const A_long repeats = identical ? static_cast<A_long>(key.end - key.first) : 1;
 		for (auto i = total - key.end; i < total - key.first; i += repeats) {
 			if ((i & 255) == 255 && (err = PF_ABORT(in))) return err;
 			const PF_FpLong state = control ? value : SequenceState(i, sequence, reverse, skipEnds);
@@ -564,7 +576,7 @@ static PF_Err CalcLayerPack(PF_InData* in, AEGP_SuiteHandler& suites, LayerPack&
 			if (!SourceRegion(matrix, smart ? smart->input->output_request.rect : PF_Rect{}, region)) continue;
 			if (source == plan.sources.size()) {
 				auto entry = sources.emplace(std::make_pair(layer, time), source);
-				if (entry.second) plan.sources.push_back({layer, time, 0, {}, {}, {}});
+				if (entry.second) plan.sources.push_back({layer, time, 0, {}, {}, {}, false});
 				source = entry.first->second;
 			}
 			auto& src = plan.sources[source];
@@ -623,10 +635,15 @@ static PF_Err FrameSetdown(PF_InData* in_data, PF_OutData* out_data)
 	return PF_Err_NONE;
 }
 
+static size_t PixelBytes(A_long depth)
+{
+	return depth == 32 ? sizeof(PF_PixelFloat) : depth == 16 ? sizeof(PF_Pixel16) : sizeof(PF_Pixel);
+}
+
 static PF_Err ClearOutput(PF_EffectWorld* output, A_long depth)
 {
 	if (!output || !output->data) return PF_Err_BAD_CALLBACK_PARAM;
-	const size_t bytes = depth == 32 ? sizeof(PF_PixelFloat) : depth == 16 ? sizeof(PF_Pixel16) : sizeof(PF_Pixel);
+	const size_t bytes = PixelBytes(depth);
 	auto* row = reinterpret_cast<unsigned char*>(output->data);
 	for (A_long y = 0; y < output->height; ++y) {
 		std::memset(row, 0, output->width * bytes);
@@ -636,11 +653,21 @@ static PF_Err ClearOutput(PF_EffectWorld* output, A_long depth)
 }
 
 static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
-	const Draw& draw, A_long mode, bool smart)
+	const Draw& draw, A_long mode, const Source* smartSource)
 {
 	if (!src || !src->data) return PF_Err_NONE;
 	PF_FloatMatrix matrix = draw.matrix;
-	if (smart) {
+	PF_Rect input = {0, 0, src->width, src->height};
+	const bool direct = smartSource && in->field == PF_Field_FRAME &&
+		GetXferMode(mode) == PF_Xfer_IN_FRONT && PixelTranslation(matrix);
+	if (smartSource) {
+		// The host may return a large backing buffer for a small non-empty
+		// result. Without resampling, only those source pixels can contribute.
+		if (direct) {
+			const PF_Rect& r = smartSource->result;
+			input = ClipRect(input, {r.left - src->origin_x, r.top - src->origin_y,
+				r.right - src->origin_x, r.bottom - src->origin_y});
+		}
 		// World coordinates are local to their respective tiles, not to max_result_rect.
 		for (int axis = 0; axis < 2; ++axis) {
 			matrix.mat[2][axis] += src->origin_x * matrix.mat[0][axis] + src->origin_y * matrix.mat[1][axis];
@@ -652,7 +679,7 @@ static PF_Err Composite(PF_InData* in, PF_EffectWorld* src, PF_EffectWorld* dst,
 		matrix.mat[2][1] += in->output_origin_y;
 	}
 
-	PF_Rect rect = ClipRect(MapRect({0, 0, src->width, src->height}, matrix, 1),
+	PF_Rect rect = ClipRect(MapRect(input, matrix, direct ? 0 : 1),
 		{0, 0, dst->width, dst->height});
 	if (!HasArea(rect)) return PF_Err_NONE;
 	PF_CompositeMode blend{};
@@ -686,7 +713,7 @@ static PF_Err Render(PF_InData* in_data, PF_OutData*, PF_ParamDef*[], PF_LayerDe
 		if (err) break;
 		do {
 			if (i % 8 == 0 && (err = PF_ABORT(in_data))) break;
-			err = Composite(in_data, &p.u.ld, output, plan->draws[i++], plan->xfer, false);
+			err = Composite(in_data, &p.u.ld, output, plan->draws[i++], plan->xfer, nullptr);
 		} while (!err && i < plan->draws.size() && plan->draws[i].source == index);
 		const PF_Err release = PF_CHECKIN_PARAM(in_data, &p);
 		if (!err) err = release;
@@ -714,6 +741,8 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 	PF_RenderRequest req = extra->input->output_request;
 	req.preserve_rgb_of_zero_alpha = true;
 	req.field = PF_Field_FRAME;
+	// RGB-only requests still need alpha to composite correctly.
+	if (req.channel_mask != PF_ChannelMask_ALPHA) req.channel_mask = PF_ChannelMask_ARGB;
 	for (size_t i = 0; i < plan->sources.size(); ++i) {
 		auto& src = plan->sources[i];
 		req.rect = src.request;
@@ -723,9 +752,12 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 		if (err) return err;
 		src.bounds = result.max_result_rect;
 		src.result = result.result_rect;
+		src.solid = result.solid != 0;
 	}
 
 	// max_result_rect must stay invariant across different requests for this frame.
+	const bool normalFrame = GetXferMode(plan->xfer) == PF_Xfer_IN_FRONT &&
+		in_data->field == PF_Field_FRAME && extra->input->output_request.field == PF_Field_FRAME;
 	PF_Rect area{}, visible{};
 	size_t kept = 0;
 	for (const auto& draw : plan->draws) {
@@ -736,18 +768,53 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 		// interpolation neighbors, but skip pixels outside this output tile.
 		const PF_Rect tile = ClipRect(bounds, extra->input->output_request.rect);
 		if (!HasArea(tile) || !HasArea(src.result)) continue;
-		PF_Rect hit = ClipRect(tile, MapRect(src.result, draw.matrix, 1));
+		// Only the returned result_rect is guaranteed opaque, never the
+		// entire max_result_rect. Resampling can create translucent edges.
+		const bool opaque = normalFrame && src.solid && PixelTranslation(draw.matrix);
+		PF_Rect hit = ClipRect(tile, MapRect(src.result, draw.matrix, opaque ? 0 : 1));
 		if (!HasArea(hit)) continue;
+		if (opaque && ContainsRect(hit, visible)) kept = 0;
 		UnionLRect(&hit, &visible);
 		src.lastDraw = kept;
-		plan->draws[kept++] = draw;
+		plan->draws[kept] = draw;
+		if (opaque) plan->draws[kept].repeats = 1;
+		++kept;
+		plan->opaqueCopy = opaque && kept == 1;
 	}
 	plan->draws.resize(kept);
 	extra->output->max_result_rect = area;
 	extra->output->result_rect = visible;
+	extra->output->solid = plan->opaqueCopy;
 	extra->output->delete_pre_render_data_func = DeletePlan;
 	extra->output->pre_render_data = plan.release();
 	return PF_Err_NONE;
+}
+
+// A single opaque normal draw on the pixel grid can initialize the whole
+// output directly. AE may return worlds larger than the request: check both
+// the actual buffer and the guaranteed opaque region before skipping the fill.
+static bool CopyOpaqueTile(const PF_EffectWorld* src, PF_EffectWorld* dst,
+	const PF_FloatMatrix& m, const PF_Rect& opaque, A_long depth)
+{
+	if (!src || !dst || !src->data || !dst->data || src->data == dst->data) return false;
+	const double x = dst->origin_x - m.mat[2][0], y = dst->origin_y - m.mat[2][1];
+	if (x < opaque.left || x + dst->width > opaque.right ||
+		y < opaque.top || y + dst->height > opaque.bottom) return false;
+	const double sx = x - src->origin_x, sy = y - src->origin_y;
+	if (sx < 0 || sy < 0 || sx + dst->width > src->width || sy + dst->height > src->height) return false;
+
+	const size_t bytes = PixelBytes(depth);
+	const size_t span = dst->width * bytes;
+	if (src->rowbytes <= 0 || dst->rowbytes <= 0 ||
+		(static_cast<size_t>(sx) + dst->width) * bytes > static_cast<size_t>(src->rowbytes) ||
+		span > static_cast<size_t>(dst->rowbytes)) return false;
+	const auto* from = reinterpret_cast<const unsigned char*>(src->data) +
+		static_cast<size_t>(sy) * src->rowbytes + static_cast<size_t>(sx) * bytes;
+	auto* to = reinterpret_cast<unsigned char*>(dst->data);
+	for (size_t row = 0; row < static_cast<size_t>(dst->height); ++row) {
+		std::memcpy(to + row * dst->rowbytes, from + row * src->rowbytes, span);
+	}
+	return true;
 }
 
 static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
@@ -774,12 +841,16 @@ static PF_Err SmartRender(PF_InData* in_data, PF_SmartRenderExtra* extra)
 			p.checkedOut = true;
 		}
 		// AE requires at least one input checkout before checkout_output.
+		bool copied = false;
 		if (!output) {
 			err = extra->cb->checkout_output(ref, &output);
-			if (!err) err = ClearOutput(output, extra->input->bitdepth);
+			if (err) break;
+			copied = plan->opaqueCopy && extra->input->output_request.channel_mask == PF_ChannelMask_ARGB &&
+				CopyOpaqueTile(p.world, output, draw.matrix, plan->sources[draw.source].result, extra->input->bitdepth);
+			if (!copied) err = ClearOutput(output, extra->input->bitdepth);
 			if (err) break;
 		}
-		err = Composite(in_data, p.world, output, draw, plan->xfer, true);
+		if (!copied) err = Composite(in_data, p.world, output, draw, plan->xfer, &plan->sources[draw.source]);
 		if (i == plan->sources[draw.source].lastDraw) {
 			const PF_Err release = extra->cb->checkin_layer_pixels(ref, CheckoutId(draw.source));
 			p.checkedOut = false;

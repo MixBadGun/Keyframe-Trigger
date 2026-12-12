@@ -47,6 +47,6 @@ This branch retains the 2.5.x parameter layout. The plug-in runs on CPU; the [CU
 python tests/run.py
 ```
 
-测试用模拟宿主运行实际规划和渲染回调代码，覆盖折返、倒放、冻结、触发移动、局部预览、取消及资源释放。AE 内还需对照热缓存与冷渲染：在 30 fps 带帧号素材上，于第 0、20 帧各设一个同值触发，数量和速率为 1，起始时间为 0。在第 30 帧将第二个触发移到第 25 帧；最新克隆应从源第 10 帧变为第 5 帧。检查撤销、重做和局部预览。
+测试用模拟宿主运行实际规划和渲染回调代码，覆盖折返、倒放、冻结、触发移动、局部预览、取消及资源释放。实际插件请按[编译与 AE 对照清单](tests/AE.md)验证。
 
-The tests exercise production planning and render callbacks with a mock host. In AE, compare warm and cold renders after moving, undoing and redoing an equal-value trigger, including cropped previews.
+The tests exercise production planning and render callbacks with a mock host. See the [Windows build and AE test checklist](tests/AE.md) for in-host comparisons.

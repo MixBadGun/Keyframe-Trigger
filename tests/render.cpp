@@ -17,6 +17,8 @@ constexpr int PF_TimeDir_LESS_THAN_OR_EQUAL = 4097;
 using PF_FpLong = double;
 using PF_Handle = void**;
 constexpr int PF_Err_NONE = 0, PF_Err_OUT_OF_MEMORY = 4, PF_Err_BAD_CALLBACK_PARAM = 516;
+constexpr int PF_ChannelMask_ALPHA = 1, PF_ChannelMask_ARGB = 15;
+constexpr int PF_Xfer_IN_FRONT = 2;
 constexpr int TRUE = 1, PF_Field_FRAME = 0, PF_MAX_CHAN16 = 32768;
 constexpr double PF_PI = 3.141592653589793;
 struct PF_FloatMatrix { double mat[3][3]; };
@@ -39,10 +41,10 @@ struct PF_ParamDef {
     } u;
 };
 struct PF_CompositeMode { int xfer, opacity, opacitySu; };
-struct PF_RenderRequest { PF_Rect rect; int preserve_rgb_of_zero_alpha, field; };
-struct PF_CheckoutResult { PF_Rect max_result_rect, result_rect; int ref_width, ref_height; };
+struct PF_RenderRequest { PF_Rect rect; int preserve_rgb_of_zero_alpha, field; int channel_mask = PF_ChannelMask_ARGB; };
+struct PF_CheckoutResult { PF_Rect max_result_rect, result_rect; int ref_width, ref_height; bool solid; };
 struct Request { PF_RenderRequest output_request; int bitdepth; void* pre_render_data; };
-struct Result { PF_Rect result_rect, max_result_rect; void (*delete_pre_render_data_func)(void*); void* pre_render_data; };
+struct Result { PF_Rect result_rect, max_result_rect; void (*delete_pre_render_data_func)(void*); void* pre_render_data; bool solid; };
 struct Host;
 struct PF_PreRenderExtra { Request* input; Result* output; Host* cb; };
 struct PF_SmartRenderExtra { Request* input; Host* cb; };
@@ -71,7 +73,12 @@ struct Host {
     double copies = 1, limit = 100, rate = 1, start = 0;
     bool second = false, frozen = false, flip = false, control = false, pingpong = false;
     int sequence = 10, offset = 0, timeScale = 30, failParam = -1, failDraw = 0;
-    int abortAfter = -1;
+    int abortAfter = -1, transformPixels = 0;
+    int mode = 1, lastMask = 0;
+    double scalePercent = 100;
+    bool solid = false;
+    int solidTime = -1;
+    PF_Rect content{0, 0, 64, 64};
     int reads = 0, checkins = 0, timeCalls = 0, controls = 0, pixelCalls = 0, handles = 0;
     std::vector<int> transformTimes;
     std::vector<PF_FloatMatrix> draws;
@@ -101,13 +108,15 @@ struct Host {
     int PF_CheckinKeyframe(int, PF_ParamDef*) { return 0; }
     int checkout(int id, int time, PF_ParamDef* p);
     int checkin(PF_ParamDef* p) { ++checkins; *p = {}; return 0; }
-    int checkout_layer(int, int layer, int id, PF_RenderRequest* req, int, int, int, PF_CheckoutResult* r) {
+    int checkout_layer(int, int layer, int id, PF_RenderRequest* req, int time, int, int, PF_CheckoutResult* r) {
         assert(id > 0 && requests.emplace(id, req->rect).second);
         if (layer == 0 || second) {
             r->max_result_rect = {0, 0, 64, 64};
+            r->solid = solid || time == solidTime;
+            lastMask = req->channel_mask;
             const auto& rect = req->rect;
-            r->result_rect = {std::max(rect.left, 0), std::max(rect.top, 0),
-                              std::min(rect.right, 64), std::min(rect.bottom, 64)};
+            r->result_rect = {std::max(rect.left, content.left), std::max(rect.top, content.top),
+                              std::min(rect.right, content.right), std::min(rect.bottom, content.bottom)};
             r->ref_width = r->ref_height = 64;
         }
         return 0;
@@ -121,6 +130,7 @@ struct Host {
     int transform_world(int, int, int, int, PF_EffectWorld*, PF_CompositeMode*, void*,
                         PF_FloatMatrix* m, int, bool, PF_Rect* r, PF_EffectWorld* dst) {
         assert(r->left >= 0 && r->top >= 0 && r->right <= dst->width && r->bottom <= dst->height);
+        transformPixels += (r->right-r->left) * (r->bottom-r->top);
         draws.push_back(*m);
         return int(draws.size()) == failDraw ? 71 : 0;
     }
@@ -130,7 +140,7 @@ struct AEGP_SuiteHandler {
     Host* ParamUtilsSuite3() { return &host; }
     Host* HandleSuite1() { return &host; }
 };
-int GetXferMode(int i) { return i; }
+int GetXferMode(int i) { return i == 1 ? PF_Xfer_IN_FRONT : 0; }
 #define PF_CHECKOUT_PARAM(in,id,t,dt,scale,p) (in)->utils->checkout(id,t,p)
 #define PF_CHECKIN_PARAM(in,p) (in)->utils->checkin(p)
 #define PF_ABORT(in) ((in)->utils->abortAfter == int((in)->utils->draws.size()) ? 93 : 0)
@@ -154,9 +164,9 @@ int Host::checkout(int id, int t, PF_ParamDef* p) {
     case IS_CONTROL_DISK: p->u.bd.value = control; break;
     case IS_FLIP_DISK: p->u.bd.value = flip; break;
     case OFFSET_DISK: p->u.td.x_value = offset * 65536; break;
-    case SCALE_SIZE_DISK: transformTimes.push_back(t); p->u.fs_d.value = 100; break;
+    case SCALE_SIZE_DISK: transformTimes.push_back(t); p->u.fs_d.value = scalePercent; break;
     case SINGLE_SCALE_DISK: case ROTATE_SCALE_DISK: p->u.fs_d.value = 100; break;
-    case XFER_MODE_DISK: p->u.pd.value = 1; break;
+    case XFER_MODE_DISK: p->u.pd.value = mode; break;
     case SECOND_LAYER_DISK: if (second) p->u.ld = world; break;
     case SKELETON_INPUT: p->u.ld = world; break;
     default: assert(false);
@@ -177,6 +187,7 @@ void workload(int n, int copies, int now, int expectedReads, size_t sources) {
     host = Host{};
     host.keys.resize(n);
     for (int i = 0; i < n; ++i) host.keys[i] = i;
+    host.offset = 1; // Sequence position affects the transform.
     host.copies = copies;
     in.current_time = now;
     auto p = plan();
@@ -195,7 +206,7 @@ void tail() {
     in.current_time = 9999;
     auto p = plan();
     assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
-    printf("10000 x 100 (default sequence): %d time, %d params, %zu records\n",
+    printf("10000 x 100 (default sequence): %d time, %d params, %zu record(s)\n",
            host.timeCalls, host.reads, p.draws.size());
     in.current_time = 400;
     host.second = true; host.copiesAt = {{400, 0}, {399, 2}};
@@ -206,6 +217,22 @@ void tail() {
     assert(p.sources[1].layer == SECOND_LAYER_DISK);
     host.keys.clear();
     assert(plan().draws.empty());
+}
+
+void neutralHistory() {
+    host = Host{};
+    host.keys.resize(10000);
+    for (int i = 0; i < 10000; ++i) host.keys[i] = i;
+    host.copies = 100;
+    in.current_time = 9999;
+    auto p = plan();
+    assert(host.reads == 18 && host.timeCalls == 1 && p.draws.size() == 1 && p.draws[0].repeats == 100);
+    printf("Neutral sequence: %d params, %d time, %zu record\n", host.reads, host.timeCalls, p.draws.size());
+    host.reads = host.checkins = host.timeCalls = 0;
+    in.current_time = 10200;
+    host.flip = true;
+    assert(plan().draws.empty() && host.reads == 11 && host.timeCalls == 1);
+    printf("Expired history: %d params, %d time\n", host.reads, host.timeCalls);
 }
 
 void playback() {
@@ -318,6 +345,83 @@ void cancellation() {
     result.delete_pre_render_data_func(result.pre_render_data);
 }
 
+void renderStack(Request req, bool expectedSolid) {
+    Result result{};
+    PF_PreRenderExtra pre{&req, &result, &host};
+    assert(!PreRender(&in, nullptr, &pre));
+    assert(result.solid == expectedSolid && result.max_result_rect.right >= 64);
+    req.pre_render_data = result.pre_render_data;
+    PF_SmartRenderExtra render{&req, &host};
+    assert(!SmartRender(&in, &render) && host.live.empty());
+    result.delete_pre_render_data_func(result.pre_render_data);
+}
+
+void opaqueStack() {
+    // Only the newest input is guaranteed opaque. Earlier frames still
+    // contribute metadata to maximum bounds, but none should fetch pixels.
+    in.current_time = 89;
+    for (int depth : {8, 16, 32}) {
+        host = Host{};
+        for (int t = 1; t < 90; ++t) host.keys.push_back(t);
+        host.solidTime = 0;
+        host.sequence = 1;
+        const int bytes = depth / 2;
+        const int pitchIn = 13 * bytes + 16, pitchOut = 6 * bytes + 8;
+        std::vector<unsigned char> src(9 * pitchIn), dst(4 * pitchOut, 0xcd);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<unsigned char>(i % 251);
+        host.world = {src.data(), 13, 9, pitchIn, 5, 8};
+        host.output = {dst.data(), 6, 4, pitchOut, 8, 10};
+        renderStack({{{8, 10, 14, 14}}, depth}, true);
+        assert(host.pixelCalls == 1 && host.draws.empty());
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < pitchOut; ++x) {
+                int expected = x < 6*bytes ? src[(y+2)*pitchIn + 3*bytes+x] : 0xcd;
+                assert(dst[y*pitchOut+x] == expected);
+            }
+        }
+    }
+    printf("90 layers (opaque front): %d pixel checkout, %zu transforms\n", host.pixelCalls, host.draws.size());
+    in.current_time = 30;
+    Request full{{{0, 0, 64, 64}}, 8};
+    for (int variant = 0; variant < 5; ++variant) {
+        host = Host{};
+        host.keys = {0, 10, 30}; host.solid = true;
+        if (variant == 0) host.solid = false;
+        if (variant == 1) host.mode = 5; // Add, not normal.
+        if (variant == 2) host.offset = 5; // Only partial overlap.
+        if (variant == 3) host.scalePercent = 110;
+        if (variant == 4) in.field = 1;
+        renderStack(full, false);
+        assert(host.pixelCalls == 3 && host.draws.size() == 3);
+        in.field = PF_Field_FRAME;
+    }
+    host = Host{};
+    host.copies = 100; host.sequence = 1; host.solid = true;
+    host.content = {4, 4, 60, 60};
+    full.output_request.channel_mask = 2;
+    renderStack(full, true);
+    assert(host.lastMask == PF_ChannelMask_ARGB && host.draws.size() == 1);
+
+    // The visible area is much smaller than the allocated backing world.
+    host = Host{};
+    host.content = {16, 16, 24, 24};
+    host.copies = 100; host.sequence = 1;
+    host.world.origin_x = 4; host.world.origin_y = 8;
+    renderStack(full, false);
+    assert(host.draws.size() == 100 && host.transformPixels == 100*8*8);
+    printf("Sparse 8x8 in 64x64: %d destination pixels for 100 draws\n", host.transformPixels);
+
+    // A padded output world extends beyond the opaque result: fall back to AE.
+    host = Host{};
+    host.solid = true; host.content = {4, 4, 60, 60};
+    host.output.origin_x = -2;
+    unsigned char out[64 * 64 * 4]{};
+    host.output.data = out;
+    full.output_request.channel_mask = PF_ChannelMask_ARGB;
+    renderStack(full, true);
+    assert(host.draws.size() == 1);
+}
+
 void geometry() {
     const auto m = CloneMatrix({0.5, 2, 45, 1, 2}, 2, true, 0.5, 8, 7);
     assert(std::abs(m.mat[0][1] + 1) < 1e-10 && std::abs(m.mat[1][0] + 1) < 1e-10);
@@ -357,11 +461,13 @@ int main() {
     workload(90, 1, 90, 374, 90);
     workload(10000, 100, 10000, 10017, 1);
     tail();
+    neutralHistory();
     geometry();
     playback();
     smart();
     tiles();
     cancellation();
+    opaqueStack();
     legacy();
     puts("PASS: planner, SmartFX and legacy callback tests");
 }
