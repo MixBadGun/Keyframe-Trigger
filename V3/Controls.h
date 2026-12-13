@@ -1,12 +1,19 @@
 #pragma once
 
 // Labels and menu strings have static storage; AE can retain menu pointers.
-struct KTText { char en[100], zh[100], ja[100], ko[100]; };
+// Windows AE reads them in the system ANSI code page, so the UTF-8 literal is
+// converted once per string and kept in `app` for AE to reference.
+struct KTText { const char* en; const char* zh; const char* ja; const char* ko; char app[100]; bool converted; };
 static char* label(KTText& t) {
-    if (!std::strcmp(lang_tagZ, "zh_CN")) return t.zh;
-    if (!std::strcmp(lang_tagZ, "ja_JP")) return t.ja;
-    if (!std::strcmp(lang_tagZ, "ko_KR")) return t.ko;
-    return t.en;
+    if (!t.converted) {
+        const char* src = t.en;
+        if (!std::strcmp(lang_tagZ, "zh_CN")) src = t.zh;
+        else if (!std::strcmp(lang_tagZ, "ja_JP")) src = t.ja;
+        else if (!std::strcmp(lang_tagZ, "ko_KR")) src = t.ko;
+        KT_AppString(src, t.app, sizeof(t.app));
+        t.converted = true;
+    }
+    return t.app;
 }
 
 // Some SDK revisions rename the buffer but keep the same parameter ABI.
@@ -76,10 +83,10 @@ static PF_Err AddControls(PF_InData* in_data) {
     END_GROUP(KT_LAYOUT_END);
 
     PF_ADD_TOPICX(TXT("Render diagnostics","渲染诊断","描画診断","렌더 진단"), fold, KT_STATUS_GROUP);
-    PF_ADD_BUTTON("—",TXT("Renderer","渲染器","レンダラー","렌더러"),PF_PUI_DISABLED,button,KT_ROUTE);
-    PF_ADD_BUTTON("—",TXT("Status","状态","状態","상태"),PF_PUI_DISABLED,button,KT_REASON);
-    PF_ADD_BUTTON("—",TXT("Active / sources","活动 / 源帧","有効 / 素材","활성 / 소스"),PF_PUI_DISABLED,button,KT_ACTIVE);
-    PF_ADD_BUTTON("—",TXT("Index / GPU hits","索引 / GPU 命中","索引 / GPU","인덱스 / GPU"),PF_PUI_DISABLED,button,KT_REUSE);
+    PF_ADD_BUTTON("-",TXT("Renderer","渲染器","レンダラー","렌더러"),PF_PUI_DISABLED,button,KT_ROUTE);
+    PF_ADD_BUTTON("-",TXT("Status","状态","状態","상태"),PF_PUI_DISABLED,button,KT_REASON);
+    PF_ADD_BUTTON("-",TXT("Active / sources","活动 / 源帧","有効 / 素材","활성 / 소스"),PF_PUI_DISABLED,button,KT_ACTIVE);
+    PF_ADD_BUTTON("-",TXT("Index / GPU hits","索引 / GPU 命中","索引 / GPU","인덱스 / GPU"),PF_PUI_DISABLED,button,KT_REUSE);
     PF_ADD_BUTTON(" ",TXT("Refresh stats","刷新统计","情報を更新","통계 갱신"),0,button,KT_REFRESH);
     END_GROUP(KT_STATUS_END);
 #undef END_GROUP
