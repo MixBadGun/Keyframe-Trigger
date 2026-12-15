@@ -1,26 +1,33 @@
 #pragma once
 
 #include <atomic>
-#include <cuda.h>
+#include "Cuda.h"
 #include "Batch.h"
 #include "InputCache.h"
+#ifndef KT_CUDA_EMU
 #include "KTriggerPtx.h"
+#endif
 
 namespace ktcuda {
 // Resolve the driver only when AE offers a CUDA device. Static linking against
 // cuda.lib would prevent Windows from loading the .aex on non-NVIDIA machines.
 struct Driver {
     HMODULE dll = nullptr;
-    decltype(&cuCtxGetCurrent) current = nullptr;
-    decltype(&cuCtxPushCurrent) push = nullptr;
-    decltype(&cuCtxPopCurrent) pop = nullptr;
-    decltype(&cuModuleLoadData) load = nullptr;
-    decltype(&cuModuleUnload) unload = nullptr;
-    decltype(&cuModuleGetFunction) function = nullptr;
-    decltype(&cuLaunchKernel) launch = nullptr;
-    decltype(&cuStreamSynchronize) sync = nullptr;
-    decltype(&cuMemcpy2DAsync) copy = nullptr;
+    api::CtxGetCurrent current = nullptr;
+    api::CtxPushCurrent push = nullptr;
+    api::CtxPopCurrent pop = nullptr;
+    api::ModuleLoadData load = nullptr;
+    api::ModuleUnload unload = nullptr;
+    api::ModuleGetFunction function = nullptr;
+    api::LaunchKernel launch = nullptr;
+    api::StreamSynchronize sync = nullptr;
+    api::Memcpy2DAsync copy = nullptr;
+    api::MemGetInfo memory = nullptr;
 
+#ifdef KT_CUDA_EMU
+    // tests/CudaEmu.h runs Composite.cu on the CPU behind the same entry points.
+    bool open();
+#else
     template<class T>
     bool resolve(T& slot, const char* name) {
         auto address = GetProcAddress(dll, name);
@@ -31,13 +38,17 @@ struct Driver {
 
     bool open() {
         dll = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (dll) resolve(copy, "cuMemcpy2DAsync_v2"); // Optional frame reuse.
+        if (dll) {
+            resolve(copy, "cuMemcpy2DAsync_v2"); // Optional frame reuse.
+            resolve(memory, "cuMemGetInfo_v2");  // Optional cache sizing.
+        }
         return dll && resolve(current, "cuCtxGetCurrent") &&
             resolve(push, "cuCtxPushCurrent_v2") && resolve(pop, "cuCtxPopCurrent_v2") &&
             resolve(load, "cuModuleLoadData") && resolve(unload, "cuModuleUnload") &&
             resolve(function, "cuModuleGetFunction") && resolve(launch, "cuLaunchKernel") &&
             resolve(sync, "cuStreamSynchronize");
     }
+#endif
 
     ~Driver() { if (dll) FreeLibrary(dll); }
 };
@@ -80,6 +91,11 @@ struct Device {
             api.function(&kernel, module, "ktComposite") != CUDA_SUCCESS) return false;
         // An unavailable extended entry must not break the original over path.
         if (api.function(&blendKernel, module, "ktBlend") != CUDA_SUCCESS) blendKernel = nullptr;
+        // Device copies of repeatedly requested inputs may use an eighth of
+        // the memory that is free right now, between 128 MiB and 1 GiB.
+        size_t free = 0, total = 0;
+        if (api.memory && api.memory(&free, &total) == CUDA_SUCCESS)
+            cache.resize((std::min)(size_t(1) << 30, (std::max)(size_t(128) << 20, free/8)));
         return true;
     }
 

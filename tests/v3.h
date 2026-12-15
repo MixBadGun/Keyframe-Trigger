@@ -178,15 +178,16 @@ template<class T> void parallelPixels(int depth,T maximum) {
     host.iterate_generic=workers;
     constexpr int w=256,h=192,pitch=w*4+8;
     host.content=host.maxBounds={0,0,w,h};
-    std::vector<T> src(pitch*h,maximum), dst(pitch*h,T(1));
+    // Straight alpha: half opacity twice gives 75% coverage of the full color.
+    std::vector<T> src(pitch*h,maximum), dst(pitch*h,T(0));
     host.world={src.data(),w,h,int(pitch*sizeof(T)),0,0};
     host.output={dst.data(),w,h,int(pitch*sizeof(T)),0,0};
     renderStack({{{0,0,w,h}},depth},false);
     assert(host.draws.empty());
     for (int y=0; y<h; ++y) {
         for (int i=0;i<w*4;++i)
-            assert(std::abs(double(dst[y*pitch+i])-.75*maximum) <= (depth==32 ? 1e-6 : 1.));
-        for (int i=w*4; i<pitch; ++i) assert(dst[y*pitch+i]==T(1));
+            assert(std::abs(double(dst[y*pitch+i])-(i%4 ? 1. : .75)*maximum) <= (depth==32 ? 1e-6 : 1.));
+        for (int i=w*4; i<pitch; ++i) assert(dst[y*pitch+i]==T(0));
     }
     PF_ParamDef controls[SKELETON_NUM_PARAMS]{};
     PF_ParamDef* params[SKELETON_NUM_PARAMS]{};

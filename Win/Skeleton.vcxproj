@@ -319,25 +319,21 @@
       <OutputFile>$(IntDir)$(TargetName).bsc</OutputFile>
     </Bscmake>
   </ItemDefinitionGroup>
-  <PropertyGroup Condition="'$(KTriggerCUDA)'=='true' And '$(Platform)'=='x64'">
+  <!-- One x64 package carries the CPU and the CUDA renderer; the effect's Renderer
+       popup picks one per instance. The embedded kernel is the checked-in
+       GPU\KTriggerPtx.h, so no CUDA Toolkit or Python is needed to build.
+       /p:KTriggerCUDA=false builds without the GPU entry points. -->
+  <PropertyGroup Condition="'$(KTriggerCUDA)'!='false' And '$(Platform)'=='x64'">
     <EnableKTriggerCUDA>true</EnableKTriggerCUDA>
     <IntDir>$(Platform)\$(Configuration)CUDA\</IntDir>
-    <TargetName>KeyframeTrigger-CUDA</TargetName>
     <OutDir Condition="'$(AE_PLUGIN_BUILD_DIR)'==''">$(ProjectDir)$(IntDir)</OutDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(EnableKTriggerCUDA)'=='true'">
     <ClCompile>
       <PreprocessorDefinitions>KTRIGGER_CUDA;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-      <AdditionalIncludeDirectories>$(IntDir);$(CUDA_PATH)\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
   </ItemDefinitionGroup>
   <ItemGroup Condition="'$(EnableKTriggerCUDA)'=='true'">
-    <CustomBuild Include="..\GPU\Composite.cu">
-      <Message>Embedding CUDA PTX</Message>
-      <Command>python "$(ProjectDir)..\GPU\ptx.py" "$(IntDir)KTriggerPtx.h"</Command>
-      <AdditionalInputs>..\GPU\Batch.h;..\GPU\ptx.py</AdditionalInputs>
-      <Outputs>$(IntDir)KTriggerPtx.h</Outputs>
-    </CustomBuild>
     <CustomBuild Include="..\SkeletonPiPL.r">
       <Message>Compiling the CUDA PiPL</Message>
       <Command>cl /nologo /DKTRIGGER_CUDA /I "$(ProjectDir)..\..\..\Headers" /EP "%(FullPath)" &gt; "$(IntDir)SkeletonPiPL.rr" || exit /b 1

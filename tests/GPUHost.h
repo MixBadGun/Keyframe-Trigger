@@ -1,7 +1,11 @@
 // Minimal GPU suite for the real CUDA selector tests. Worlds have null CPU data.
 #pragma once
 #include <Windows.h>
+#ifdef KT_CUDA_EMU
+#include "CudaEmu.h"
+#else
 #include <cuda.h>
+#endif
 
 constexpr int PF_GPU_Framework_CUDA = 3;
 constexpr int PF_OutFlag2_SUPPORTS_GPU_RENDER_F32 = 1 << 25;

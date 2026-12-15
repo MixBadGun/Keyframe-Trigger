@@ -89,7 +89,7 @@ static Blend gpuMode(A_long popup) {
     }
 }
 
-constexpr int maxLive = 4;
+constexpr int maxLive = 16;
 constexpr int maxBlends = 256;
 constexpr size_t maxOps = 4096;
 
@@ -106,7 +106,10 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
     if (input.what_gpu != PF_GPU_Framework_CUDA || !dev) return decline("No CUDA device");
     if (dev->disabled || input.device_index != dev->index) return decline("Device unavailable");
     if (mode == Blend::Unsupported) return decline("CPU blend mode");
-    if (mode != Blend::Front && !dev->blendKernel) return decline("Missing blend kernel");
+    // In front and Behind are the same accumulation in opposite directions:
+    // walk the clones nearest first and stop at the first opaque pixel.
+    const bool under = mode == Blend::Front || mode == Blend::Behind;
+    if (!under && !dev->blendKernel) return decline("Missing blend kernel");
     if ((input.bitdepth != 8 && input.bitdepth != 16 && input.bitdepth != 32) ||
         input.output_request.channel_mask != PF_ChannelMask_ARGB ||
         input.output_request.field != PF_Field_FRAME || in->field != PF_Field_FRAME ||
@@ -126,14 +129,20 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
     }
     std::vector<Prepared> ops;
     ops.reserve(plan.draws.size());
-    const size_t empty = plan.sources.size();
+    const size_t empty = plan.sources.size(), total = plan.draws.size();
+    const auto at = [&](size_t step) { return mode == Blend::Front ? total-1-step : step; };
+    std::vector<size_t> last(empty);
+    for (size_t k = 0; k < total; ++k) last[plan.draws[at(k)].source] = k;
     size_t held[maxLive];
     std::fill_n(held, maxLive, empty);
     int count = 0, blends = 0;
-    for (size_t i = 0; i < plan.draws.size(); ++i) {
+    for (size_t k = 0; k < total; ++k) {
+        const size_t i = at(k);
         const auto& draw = plan.draws[i];
         Prepared p{};
         p.drawIndex = i;
+        p.step = k;
+        p.last = last[draw.source];
         const auto& result = plan.sources[draw.source].result;
         const auto box = ClipRect(input.output_request.rect,
             MapRect(result, draw.matrix, PixelTranslation(draw.matrix) ? 0 : 1));
@@ -148,7 +157,7 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
         if (p.flush) {
             int available = slots;
             for (int j = 0; j < slots; ++j) {
-                if (held[j] == empty || plan.sources[held[j]].lastDraw < i) {
+                if (held[j] == empty || last[held[j]] < k) {
                     held[j] = empty;
                     available = j;
                 }
@@ -175,7 +184,7 @@ static bool prepare(PF_InData* in, PF_PreRenderExtra* extra, LayerPack& plan) {
         AEGP_SuiteHandler suites(in->pica_basicP);
         plan.cacheable = kt::state(in,suites,PF_ParamIndex_CHECK_ALL,plan.inputStamp);
     }
-    plan.gpuBlend = mode;
+    plan.gpuBlend = under ? Blend::Front : mode;
     plan.gpu.swap(ops);
     return true;
 }
@@ -269,7 +278,7 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
         const auto& p = plan->gpu[i];
         if (p.flush) {
             flush();
-            release(p.drawIndex);
+            release(p.step);
             if (err) break;
         }
         if (!batch.count && (err = PF_ABORT(in))) break;
@@ -305,7 +314,7 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
                     if (s.ticket) pending = true;
                 }
             }
-            s.last = src.lastDraw;
+            s.last = p.last;
         }
         if (!i) {
             PF_EffectWorld* dst = nullptr;
@@ -325,7 +334,7 @@ static PF_Err render(PF_InData* in, PF_SmartRenderExtra* extra) {
     }
     if (!err) flush();
     wait();
-    release(plan->draws.size());
+    release(size_t(-1));
     Publish(*plan, "CUDA", err ? "Aborted / GPU error" :
         (direct ? (tiled ? "Adaptive" : "Fused") : "Tiled"), hits);
     return err;

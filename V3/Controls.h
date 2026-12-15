@@ -89,6 +89,11 @@ static PF_Err AddControls(PF_InData* in_data) {
     PF_ADD_BUTTON("-",TXT("Index / GPU hits","索引 / GPU 命中","索引 / GPU","인덱스 / GPU"),PF_PUI_DISABLED,button,KT_REUSE);
     PF_ADD_BUTTON(" ",TXT("Refresh stats","刷新统计","情報を更新","통계 갱신"),0,button,KT_REFRESH);
     END_GROUP(KT_STATUS_END);
+    // One package carries both renderers. The choice is per effect instance and
+    // is saved with the project; CPU stays the default for existing projects.
+    PF_ADD_POPUPX(TXT("Renderer","渲染方式","レンダラー選択","렌더 방식"),2,1,
+        TXT("CPU|GPU (CUDA)","CPU|GPU (CUDA)","CPU|GPU (CUDA)","CPU|GPU (CUDA)"),
+        PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY,KT_RENDERER);
 #undef END_GROUP
 #undef DECIMAL
 #undef NUMBER

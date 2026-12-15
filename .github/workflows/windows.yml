@@ -24,6 +24,7 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
           python tests\run.py || exit /b 1
+          python tests\run.py --emu || exit /b 1
           rc /nologo /fo "%RUNNER_TEMP%\SkeletonPiPL.res" Win\SkeletonPiPL.rc
       - name: Check for private SDK
         id: config

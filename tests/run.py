@@ -23,14 +23,19 @@ code += source("KTrigger_Func.cpp").replace('#include "KTrigger.h"', '')
 # Include the actual popup-to-transfer table, not a mock numeric mapping.
 table = cpp.rindex("typedef struct {", 0, cpp.index("} XferTable;"))
 code += cpp[table:cpp.index('extern "C" DllExport')]
-if "--cuda" in sys.argv:
+emu = "--emu" in sys.argv
+gpu = emu or "--cuda" in sys.argv
+if gpu:
     # Exercise the actual selector switch, not just the individual handlers.
     code += cpp[cpp.rindex("PF_Err\nEffectMain("):]
 with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "source.inc").write_text(code, encoding="utf-8")
     options = ["/I" + tmp, "/I" + str(repo)]
-    if "--cuda" in sys.argv:
-        runpy.run_path(str(repo / "GPU/ptx.py"))["embed"](Path(tmp) / "KTriggerPtx.h", test=True)
+    if emu:
+        # The device path and the kernel source, executed on the CPU.
+        options += ["/DKTRIGGER_CUDA", "/DKT_CUDA_EMU", "/DNOMINMAX"]
+    elif gpu:
+        runpy.run_path(str(repo / "GPU/ptx.py"))["embed"](Path(tmp) / "KTriggerPtx.h")
         cuda = (Path(os.environ["CUDA_PATH"]) if os.environ.get("CUDA_PATH") else
                 Path(importlib.util.find_spec("triton").origin).parent / "backends/nvidia")
         options += ["/DKTRIGGER_CUDA", "/DNOMINMAX", "/I" + str(cuda / "include"),

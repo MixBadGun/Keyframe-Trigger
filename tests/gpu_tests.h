@@ -3,6 +3,61 @@
 #include <array>
 #include <chrono>
 
+#ifdef KT_CUDA_EMU
+// The kernel source, compiled for the host. Each launch walks the same grid
+// of 16x16 blocks and builds the same per-tile draw mask as the device entry.
+#include "../GPU/Composite.cu"
+namespace ktcuda {
+static CUresult KT_CUDA_CALL emuLoad(CUmodule* module, const void*) {
+    *module = reinterpret_cast<CUmodule>(size_t(1));
+    return 0;
+}
+static CUresult KT_CUDA_CALL emuUnload(CUmodule) { return 0; }
+static CUresult KT_CUDA_CALL emuFunction(CUfunction* f, CUmodule, const char* name) {
+    *f = reinterpret_cast<CUfunction>(size_t(std::strcmp(name, "ktBlend") ? 1 : 2));
+    return 0;
+}
+static CUresult KT_CUDA_CALL emuLaunch(CUfunction f, unsigned gx, unsigned gy, unsigned,
+    unsigned, unsigned, unsigned, unsigned, CUstream, void** params, void**) {
+    const Batch batch = *static_cast<const Batch*>(params[0]);
+    const bool front = reinterpret_cast<size_t>(f) == 1;
+    for (unsigned blockY = 0; blockY < gy; ++blockY) for (unsigned blockX = 0; blockX < gx; ++blockX) {
+        const int bx = batch.startX + int(blockX)*tile + batch.dst.x;
+        const int by = batch.startY + int(blockY)*tile + batch.dst.y;
+        unsigned bits = 0;
+        if (batch.dense) bits = 0xffffffffu >> (maxDraws-batch.count);
+        else for (int lane = 0; lane < 32; ++lane) if (touches(batch, lane, bx, by)) bits |= 1u << lane;
+        if (!bits && !batch.first) continue;
+        for (int ty = 0; ty < tile; ++ty) for (int tx = 0; tx < tile; ++tx) {
+            const int col = batch.startX + int(blockX)*tile + tx;
+            const int row = batch.startY + int(blockY)*tile + ty;
+            if (col >= batch.dst.width || row >= batch.dst.height) continue;
+            if (front) shade<true>(batch, bits, col, row);
+            else shade<false>(batch, bits, col, row);
+        }
+    }
+    return 0;
+}
+static CUresult KT_CUDA_CALL emuSync(CUstream) { return 0; }
+static CUresult KT_CUDA_CALL emuCopy(const CUDA_MEMCPY2D* op, CUstream) {
+    for (size_t row = 0; row < op->Height; ++row)
+        std::memcpy(reinterpret_cast<char*>(op->dstDevice) + row*op->dstPitch,
+                    reinterpret_cast<const char*>(op->srcDevice) + row*op->srcPitch, op->WidthInBytes);
+    return 0;
+}
+static CUresult KT_CUDA_CALL emuMemory(size_t* free, size_t* total) {
+    *free = *total = size_t(8) << 30;
+    return 0;
+}
+bool Driver::open() {
+    current = cuCtxGetCurrent; push = cuCtxPushCurrent; pop = cuCtxPopCurrent;
+    load = emuLoad; unload = emuUnload; function = emuFunction; launch = emuLaunch;
+    sync = emuSync; copy = emuCopy; memory = emuMemory;
+    return true;
+}
+}
+#endif
+
 namespace {
 void checked(CUresult result) {
     if (result != CUDA_SUCCESS) {
@@ -180,18 +235,25 @@ Comparison compareGpu(Request req, const char* name, bool fail = false, bool pal
                 for (int i = int(floor(u)); i <= int(floor(u))+1; ++i) {
                     if (i < 0 || i >= 63 || j < 0 || j >= 62) continue;
                     const auto& src = frames[d.source]->cpu[j*66+i];
+                    // Inputs are straight: weight each tap's color by its alpha.
                     double w = (1-std::abs(u-i))*(1-std::abs(v-j));
-                    for (int c = 0; c < 4; ++c) p[c] += w*src[c];
+                    for (int c = 0; c < 3; ++c) p[c] += w*src[c]*src[3];
+                    p[3] += w*src[3];
                 }
             }
             for (double& c:p) c *= d.opacity;
             for (int n = 0; n < d.repeats; ++n) reference(host.mode, p, dst);
         }
+        // The output is straight again. Compare it in the premultiplied
+        // domain of the reference, and directly wherever alpha is significant.
         for (int c = 0; c < 4; ++c) {
             assert(std::isfinite(actual[c]));
-            error.maxError = std::max(error.maxError, std::abs(actual[c]-dst[c]));
+            const double value = c < 3 ? double(actual[c])*actual[3] : actual[c];
+            error.maxError = std::max(error.maxError, std::abs(value-dst[c]));
             if (levels) error.maxCodes = std::max(error.maxCodes,
-                std::abs(codeValue(actual[c], levels) - codeValue(dst[c], levels)));
+                std::abs(codeValue(value, levels) - codeValue(dst[c], levels)));
+            if (c < 3 && dst[3] > .05) assert(std::abs(actual[c]-dst[c]/dst[3]) < 2e-4);
+            if (c < 3 && dst[3] == 0) assert(actual[c] == 0);
         }
     }
     if (!palette || error.maxError >= 1e-5 || error.maxCodes > 1)
@@ -200,6 +262,48 @@ Comparison compareGpu(Request req, const char* name, bool fail = false, bool pal
     assert(error.maxError < 1e-5 && error.maxCodes <= 1);
     result.delete_pre_render_data_func(result.pre_render_data);
     return error;
+}
+
+// A white shape with a soft edge and white "matte" color left under its fully
+// transparent pixels, stacked over an opaque dark one. Blending the straight
+// colors as if they were premultiplied turns the whole soft edge white.
+void edges(Request req) {
+    host = Host{};
+    host.keys = {0, 10};
+    host.rate = 0;
+    host.startAt = {{0, 0}, {10, 1}};
+    host.offset = 0;
+    Result result{};
+    PF_PreRenderExtra pre{&req, &result, &host};
+    assert(!EffectMain(PF_Cmd_SMART_PRE_RENDER, &in, nullptr, nullptr, nullptr, &pre));
+    assert(result.flags & PF_RenderOutputFlag_GPU_RENDER_POSSIBLE);
+    req.pre_render_data = result.pre_render_data;
+    const auto& plan = *static_cast<const LayerPack*>(req.pre_render_data);
+    assert(plan.sources.size() == 2 && plan.draws.size() == 2);
+    const auto& r = req.output_request.rect;
+    const int width = r.right-r.left, height = r.bottom-r.top;
+    DevicePixels out(0, host.output, r.left, r.top, width, height, width);
+    std::vector<std::unique_ptr<DevicePixels>> frames;
+    for (size_t i = 0; i < 2; ++i) {
+        frames.emplace_back(new DevicePixels(0, host.worlds[CheckoutId(i)], 0, 0, 64, 64, 64));
+        const bool top = plan.draws[1].source == i;
+        for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+            const float ramp = std::min(1.f, std::max(0.f, (x-20)/8.f));
+            frames[i]->cpu[y*64+x] = top ? Float4{{1, 1, 1, ramp}} : Float4{{.1f, .1f, .1f, 1}};
+        }
+        checked(cuMemcpyHtoD(frames[i]->device, frames[i]->cpu.data(), frames[i]->bytes()));
+    }
+    PF_SmartRenderExtra render{&req, &host};
+    assert(!EffectMain(PF_Cmd_SMART_RENDER_GPU, &in, nullptr, nullptr, nullptr, &render) && host.live.empty());
+    checked(cuMemcpyDtoH(out.cpu.data(), out.device, out.bytes()));
+    for (int row = 0; row < height; ++row) for (int col = 0; col < width; ++col) {
+        const float a = std::min(1.f, std::max(0.f, (r.left+col-20)/8.f));
+        const auto& p = out.cpu[row*width+col];
+        for (int c = 0; c < 3; ++c) assert(std::abs(p[c] - (a + (1-a)*.1f)) < 1e-5);
+        assert(p[3] == 1);
+    }
+    result.delete_pre_render_data_func(result.pre_render_data);
+    puts("PASS: soft edges over an opaque clone stay free of matte color");
 }
 
 void blendMatrix(Request req) {
@@ -299,6 +403,15 @@ void testCuda() {
     other = req; other.output_request.field = 1; rejected(other);
     other = req; other.output_request.channel_mask = PF_ChannelMask_ALPHA; rejected(other);
     blendMatrix(req);
+    // The Renderer popup keeps an instance on the CPU even when AE offers CUDA.
+    host = Host{};
+    host.settings[KT_RENDERER] = 1;
+    in.token = 77;
+    rejected(req);
+    assert(std::string(kt::runtime(77)->last.reason) == "CPU selected");
+    kt::retire(77);
+    in.token = 0;
+    edges(req);
     host = Host{};
     auto* device = static_cast<ktcuda::Device*>(state.gpu_data);
     const auto saved = device->blendKernel;
@@ -308,13 +421,19 @@ void testCuda() {
     host = Host{};
     host.sequence = 1; host.copies = host.limit = 300;
     compareGpu(req, "Long repeat split");
-    // Five sources each needed twice cannot fit the four-world budget.
+    // Seventeen sources each needed twice cannot fit sixteen live worlds.
+    host = Host{};
+    host.rate = 0;
+    host.keys.resize(34);
+    for (int i = 0; i < 34; ++i) { host.keys[i] = i; host.startAt[i] = i%17; }
+    in.current_time = 40;
+    rejected(req);
+    in.current_time = 30;
+    // The same ID can stay open across a batch while others are evicted.
     host = Host{};
     host.rate = 0;
     host.keys = {0,1,2,3,4,5,6,7,8,9};
     for (int i = 0; i < 10; ++i) host.startAt[i] = i%5;
-    rejected(req);
-    // The same ID can stay open across a batch while others are evicted.
     host.startAt[4] = 0; host.startAt[6] = 5; host.startAt[7] = 6;
     host.startAt[8] = 7; host.startAt[9] = 0;
     host.peak = 0; host.pixelCalls = 0;
@@ -390,6 +509,6 @@ void testCuda() {
     assert(!EffectMain(PF_Cmd_GPU_DEVICE_SETDOWN, &in, &output, nullptr, nullptr, &end) && !suitesMock.acquired && !suitesMock.gpu.allocations);
     checked(cuStreamDestroy(stream));
     checked(cuDevicePrimaryCtxRelease(gpu));
-    puts("PASS: real CUDA dispatch, fallback, lifetime and error handling");
+    puts("PASS: CUDA dispatch, fallback, lifetime and error handling");
 }
 }

@@ -13,22 +13,39 @@ struct Band {
     bool behind;
 };
 
+// AE worlds hold straight (unmatted) colors, alpha first. Opacity therefore
+// scales alpha only, and the colors are weighted by alpha while blending.
+// Stacking the same pixel n times only raises its coverage: 1-(1-a)^n.
+static bool overStraight(const Band& b, float sa, float da, const float* s, float* d) {
+    sa *= b.opacity;
+    if (!(sa > 0)) return false;
+    if (b.repeats > 1 && sa < 1) {
+        float through = 1-sa;
+        if (b.repeats <= 4) for (int i=1; i<b.repeats; ++i) through *= 1-sa;
+        else through = std::pow(through,float(b.repeats));
+        sa = 1-through;
+    }
+    // Weights of the clone and of the existing output in the result.
+    const float ws = b.behind ? sa*(1-da) : sa;
+    const float wd = b.behind ? da : da*(1-sa);
+    const float alpha = ws+wd;
+    if (!(alpha > 0) || ws == 0) return false;
+    for (int k=1; k<4; ++k) d[k] = (s[k]*ws + d[k]*wd)/alpha;
+    d[0] = alpha;
+    return true;
+}
+
 template<class T, unsigned max>
 static void integerPixel(const Band& b, const unsigned char* src, unsigned char* dst) {
     T s[4], d[4];
     std::memcpy(s, src, sizeof(s));
+    if (!s[0]) return;
     std::memcpy(d, dst, sizeof(d));
-    const auto a = unsigned(std::lround(b.opacity*max));
-    for (auto& c : s) c = T((unsigned(c)*a+max/2)/max);
-    if (!(s[0] || s[1] || s[2] || s[3])) return;
-    for (int i=0; i<b.repeats; ++i) {
-        const auto* front = b.behind ? d : s;
-        const auto* back = b.behind ? s : d;
-        const unsigned inv = max-(std::min)(max,unsigned(front[0]));
-        for (int k=0; k<4; ++k)
-            d[k] = T((std::min)(max,unsigned(front[k])+(unsigned(back[k])*inv+max/2)/max));
-        if (!inv) break;
-    }
+    float fs[4], fd[4];
+    for (int k=0; k<4; ++k) { fs[k] = float(s[k]); fd[k] = float(d[k]); }
+    if (!overStraight(b, fs[0]/max, fd[0]/max, fs, fd)) return;
+    d[0] = T((std::min)(float(max), fd[0]*max+.5f));
+    for (int k=1; k<4; ++k) d[k] = T((std::min)(float(max), fd[k]+.5f));
     std::memcpy(dst,d,sizeof(d));
 }
 
@@ -36,16 +53,7 @@ static void floatPixel(const Band& b, const unsigned char* src, unsigned char* d
     float s[4], d[4];
     std::memcpy(s,src,sizeof(s));
     std::memcpy(d,dst,sizeof(d));
-    for (float& c:s) c *= b.opacity;
-    if (!(s[0] || s[1] || s[2] || s[3])) return;
-    for (int i=0; i<b.repeats; ++i) {
-        const auto* front = b.behind ? d : s;
-        const auto* back = b.behind ? s : d;
-        const float inv = 1.f-front[0];
-        for (int k=0; k<4; ++k) d[k] = front[k]+back[k]*inv;
-        if (inv == 0) break;
-    }
-    std::memcpy(dst,d,sizeof(d));
+    if (overStraight(b, s[0], d[0], s, d)) std::memcpy(dst,d,sizeof(d));
 }
 
 static PF_Err blendRows(void* ptr, A_long thread, A_long part, A_long parts) {

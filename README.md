@@ -33,18 +33,18 @@ You can refer to the article below for information. Please note that the latest 
 * [v2.1 更新 & 使用例](https://www.bilibili.com/opus/1059827757801799682)
 * [v2.3 更新 & 使用例](https://www.bilibili.com/opus/1104365177069895705)
 
-## Windows x64：CPU 或 CUDA / Choose a build
+## Windows x64：CPU 与 GPU 同一个包 / One package, two renderers
 
-**默认是 CPU 版**，原有编译命令和 GitHub Actions 不需要 CUDA。可选 CUDA 版在同一个插件里保留 CPU 渲染器。两版的 Match Name 相同，**只安装其中一个**。
+只有一个 `.aex`，CPU 和 CUDA 渲染器都在里面。在效果控件最下方的 **渲染方式** 下拉框里按实例选择 **CPU**（默认）或 **GPU (CUDA)**；GPU 条件不满足时自动回到 CPU。没有 NVIDIA 显卡的机器也能正常加载。
 
 在 SDK 的 `Examples\Effect\Keyframe-Trigger` 目录下，用 VS 2022 x64 Native Tools 命令行运行：
 
 ```bat
 set "AE_PLUGIN_BUILD_DIR=%CD%\Win\x64\preview"
-msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:KTriggerCUDA=true /m
+msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:TargetName=KeyframeTrigger /m
 ```
 
-CUDA 版输出 `KeyframeTrigger-CUDA.aex`。构建需要 Python 3、Windows AE SDK 和 CUDA Toolkit；运行时按需加载 NVIDIA 驱动。
+构建只需要 Windows AE SDK，不需要 CUDA Toolkit 或 Python；CUDA 内核以预编译 PTX 的形式随仓库提供（`GPU/KTriggerPtx.h`），运行时按需加载 NVIDIA 驱动。
 
 **8 / 16 / 32 bpc** 均可请求 CUDA。需要 AE 提供 CUDA 浮点缓冲、高质量、全通道、非分场渲染。项目位深和设备像素格式是两回事：内核按 `PF_PixelFormat_GPU_BGRA128` 采样，位深转换由宿主处理。AE 未提供 GPU 渲染、模式不支持或超过资源预算时走 CPU。
 
@@ -55,7 +55,7 @@ CUDA 版输出 `KeyframeTrigger-CUDA.aex`。构建需要 Python 3、Windows AE S
 
 [完整编译、回退条件与验收步骤](tests/AE.md)
 
-CPU is the default. Use `/p:KTriggerCUDA=true` for the optional Windows x64 CUDA build with CPU fallback. Install one variant only. With high-quality, full-channel progressive CUDA float worlds, 8/16/32-bpc requests can use Foreground Over, Background Over, Add, Multiply, Screen, Overlay, Hard Light, Darken, Lighten, Exclusion and Subtract. Other transfers stay on CPU.
+The Windows x64 build is a single plug-in with both renderers; pick CPU (default) or GPU (CUDA) per effect instance with the Renderer popup at the bottom of the effect controls. No CUDA Toolkit is needed to build. With high-quality, full-channel progressive CUDA float worlds, 8/16/32-bpc requests can use Foreground Over, Background Over, Add, Multiply, Screen, Overlay, Hard Light, Darken, Lighten, Exclusion and Subtract. Other transfers, and any request the GPU path declines, render on the CPU.
 
 ## Windows x64 在线编译 / GitHub Actions
 

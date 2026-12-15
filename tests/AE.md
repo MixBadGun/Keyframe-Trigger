@@ -1,6 +1,6 @@
 # Windows x64 编译与 AE 对照清单
 
-用 `Better-Keyframe-Trigger` 的同一提交分别构建 CPU 版和 CUDA 版。默认 CPU 版不需要 CUDA Toolkit 或 Python。使用工程副本，每次仅加载一个同名插件，切换版本后重启 AE。
+Windows x64 只构建一个同时包含 CPU 和 CUDA 路径的插件，不需要 CUDA Toolkit 或 Python。使用工程副本，每次仅加载一个同名插件。
 
 ## 本地编译
 
@@ -10,37 +10,32 @@
 git rev-parse --short HEAD
 set "AE_PLUGIN_BUILD_DIR=%CD%\Win\x64\preview"
 msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:TargetName=KeyframeTrigger /m
+dumpbin /dependents "%AE_PLUGIN_BUILD_DIR%\KeyframeTrigger.aex"
 ```
 
-CPU 产物：`Win\x64\preview\KeyframeTrigger.aex`。
+产物只有一个：`Win\x64\preview\KeyframeTrigger.aex`，同时包含 CPU 和 CUDA 渲染路径，由效果里的「渲染方式」下拉框切换。构建不需要 CUDA Toolkit 或 Python：驱动接口声明在 `GPU/Cuda.h`，内核以预编译 PTX（compute_75）的形式放在 `GPU/KTriggerPtx.h`。依赖列表不应含 nvcuda.dll 或 cudart，驱动在 AE 提供 CUDA 设备时才动态加载。
 
-**可选 CUDA 版**：在同一窗口中确认 Python 3 和 CUDA Toolkit 已配置。建议按 [Adobe GPU 构建说明](https://ae-plugins.docsforadobe.dev/intro/gpu-build-instructions/) 选择版本，例如 AE 25.4 / 27.0 x64 使用 CUDA 12.8。运行：
+改过 `GPU/Composite.cu` 或 `GPU/Batch.h` 后运行 `python GPU/ptx.py` 重新生成 `GPU/KTriggerPtx.h` 并一起提交。脚本在设置了 `CUDA_PATH` 时用 nvcc，否则用 CUDA 版 PyTorch 自带的 NVRTC，编译本身不需要显卡。建议按 [Adobe GPU 构建说明](https://ae-plugins.docsforadobe.dev/intro/gpu-build-instructions/) 选择 Toolkit 版本。
 
-```bat
-python --version
-"%CUDA_PATH%\bin\nvcc.exe" --version
-msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:KTriggerCUDA=true /m
-dumpbin /dependents "%AE_PLUGIN_BUILD_DIR%\KeyframeTrigger-CUDA.aex"
-```
-
-CUDA 产物：`Win\x64\preview\KeyframeTrigger-CUDA.aex`。使用独立的中间目录和 PiPL。PTX（compute_75）嵌入插件，不必复制 .cu、.ptx 或 CUDA 运行库。依赖列表不应含 nvcuda.dll 或 cudart。编译失败时记录 SDK 和 Toolkit 版本、第一处错误和文件行号。
+需要不含 GPU 入口的版本时加 `/p:KTriggerCUDA=false`。
 
 ## 确认走的是哪条渲染路径
 
-1. 使用 CUDA 版，项目选择 Mercury GPU 加速 (CUDA)，图层最佳质量、全通道、非分场。分别在 8、16 和 32 bpc 下清缓存渲染。用调试器或 NVIDIA 性能工具确认向前覆盖走 `ktComposite`，其余 10 种支持的模式走 `ktBlend`。检查的是实际回调和内核，不能仅凭项目位深判断。记录请求的 `bitdepth`、`what_gpu` 和设备像素格式；AE 可能用浮点缓冲处理低位深工程。
-2. 切换到仅软件，或选择溶解、柔光、差异、色相、饱和度、颜色、发光度、Alpha 添加、相除。确认命中 `SmartRender` CPU 路径，传给 AE 的混合模式不变。打开多帧渲染测试中断和续播；有条件时在无 NVIDIA 驱动的机器上检查插件能否加载。
-3. 设备初始化时，CUDA 上下文、驱动或 PTX 不可用则拒绝设备。预渲染时检查格式、请求和输入生命周期，再决定是否设置 GPU 标志。设备副本缓存另限 128 MiB。每批最多 32 条绘制、256 次混合；长重复分批且共享源帧。最多同时持有 4 个源，按最大有效输入矩形估算 512 MiB 预算（不含输出、行填充和宿主缓存）。无法安排输入生命周期、超过 4096 条分批后的绘制记录，或变换超出定点范围时返回 CPU。
+1. 「渲染方式」选 GPU (CUDA)，项目选择 Mercury GPU 加速 (CUDA)，图层最佳质量、全通道、非分场。分别在 8、16 和 32 bpc 下清缓存渲染。用调试器或 NVIDIA 性能工具确认向前覆盖和向后覆盖走 `ktComposite`，其余 9 种支持的模式走 `ktBlend`。检查的是实际回调和内核，不能仅凭项目位深判断。记录请求的 `bitdepth`、`what_gpu` 和设备像素格式；AE 可能用浮点缓冲处理低位深工程。
+2. 「渲染方式」选 CPU、项目切换到仅软件，或选择溶解、柔光、差异、色相、饱和度、颜色、发光度、Alpha 添加、相除。确认命中 `SmartRender` CPU 路径，传给 AE 的混合模式不变。打开多帧渲染测试中断和续播；有条件时在无 NVIDIA 驱动的机器上检查插件能否加载。
+3. 设备初始化时，CUDA 上下文、驱动或 PTX 不可用则拒绝设备。预渲染时检查格式、请求和输入生命周期，再决定是否设置 GPU 标志。设备副本缓存另限 128 MiB。每批最多 32 条绘制、256 次混合；长重复分批且共享源帧。最多同时持有 16 个源，按最大有效输入矩形估算 512 MiB 预算（不含输出、行填充和宿主缓存）。无法安排输入生命周期、超过 4096 条分批后的绘制记录，或变换超出定点范围时返回 CPU。
 4. [AE 的 GPU 回调](https://ae-plugins.docsforadobe.dev/effect-basics/command-selectors/)只提供设备缓冲。若已经进入 GPU 渲染才发生设备或内核故障，当前帧会报错，后续预渲染不再使用该设备，直到重新初始化。不要把当前帧失败当作成功回退。
 
 ## 无 AE 的开发测试
 
 ```bat
 python tests/run.py
+python tests/run.py --emu
 python tests/run.py --cuda
 python tests/run.py --cuda --benchmark
 ```
 
-第一条只用 MSVC 和 Python。后两条需要 NVIDIA 显卡，使用真实 CUDA 驱动和内核，模拟 AE 回调。无 Toolkit 的开发机也可用 Windows CUDA 版 PyTorch 的 NVRTC 和 Triton 的驱动头文件及导入库运行测试。测试比较双精度参考、非对齐行距、裁剪原点、旋转翻转、重复与跨批复用，并检查回退、取消和出错时的释放。参考算法为预乘色双线性采样；AE 自身的采样与混合仍需实测。
+前两条只用 MSVC 和 Python。`--emu` 把 `GPU/Composite.cu` 原样编译到 CPU 上，用软件驱动跑完整的 GPU 选择器、分批、输入生命周期和缓存逻辑，没有 NVIDIA 显卡的机器和 CI 也能检查 GPU 路径的像素结果。后两条需要 NVIDIA 显卡，使用真实 CUDA 驱动和内核，模拟 AE 回调。无 Toolkit 的开发机也可用 Windows CUDA 版 PyTorch 的 NVRTC 和 Triton 的驱动头文件及导入库运行测试。测试比较双精度参考、非对齐行距、裁剪原点、旋转翻转、重复与跨批复用，并检查回退、取消和出错时的释放。输入和输出按 AE 的直通 Alpha 约定生成和比较，参考算法逐采样点按 Alpha 加权后双线性插值；另有一例专门检查带白色底色的软边叠在不透明克隆上不出白边。AE 自身的采样与混合仍需实测。
 
 `--cuda` 用真实的插件菜单映射测试 3 种位深 × 11 种模式。低位深测试把输入按 255 或 32768 量化并归一化到浮点 GPU 缓冲，再将内核与独立双精度参考分别量化后比较，允许最多相差 1 个码值。宿主可能在其他阶段舍入或转换颜色，因此仍需逐帧对照。
 
@@ -66,6 +61,7 @@ python tests/run.py --cuda --benchmark
 | 热缓存刷新 | 第 0、20 帧各设同值触发；数量、速率为 1，起始时间为 0。缓存到第 30 帧后把第二个触发移至第 25 帧 | 最新克隆从源帧 10 变成 5；撤销、重做后分别为 10、5，与冷渲染一致 |
 | 长时间线 | 序列数量 10，数量和同屏上限 100，不冻结、不翻转，偏移与角度为 0，累积缩放 100%。随后分别启用偏移、翻转及冻结 | 初始重叠与对照一致；开启变化后，序列位置和翻转奇偶不能因早期克隆过期而重置 |
 | 不透明遮挡 | 0–89 帧每帧触发一次，数量 1，最大持续时间 3 秒，同屏 100，向前覆盖，不透明素材完全重合 | 第 89 帧只见最新克隆。再用半透明边缘、部分错位、旋转、相加分别验证，底层贡献应与对照一致 |
+| 半透明边缘（白边） | 带抗锯齿或羽化边缘的抠像素材，透明区域底色为白色（如部分 PNG），克隆相互重叠并带旋转或缩放。分别用 CPU 和 GPU (CUDA) 渲染 | 两种渲染方式的边缘一致，重叠处没有白色或亮色描边；整像素平移（CPU MT）与带缩放的克隆边缘也一致 |
 | 小区域合成 | 透明 4K 预合成中放小色块，100 次重叠，分别测试整像素、半像素位移、负坐标和半分辨率 | 边缘不缺行、不偏移；局部预览与全画面一致，半透明叠加次数不变 |
 
 冷缓存和热缓存分开记录。固定同一渲染区间，每版各跑 3 次取中位数，附 AE 与 SDK 版本、位深、分辨率、多帧渲染状态和首个差异帧。若有弹窗，请截取原文。模拟测试中的请求次数不能换算为 AE 帧率。

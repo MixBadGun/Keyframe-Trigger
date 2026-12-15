@@ -160,6 +160,7 @@ enum {
 	KT_REUSE = 69,
 	KT_REFRESH = 70,
 	KT_STATUS_END = 71,
+	KT_RENDERER = 72,	// 1 = CPU, 2 = GPU (CUDA) with automatic CPU fallback
 	SKELETON_NUM_PARAMS
 };
 

@@ -10,20 +10,23 @@ struct FrameKey {
     A_u_long scale;
     PF_Rect request, result;
     double dx, dy, par;
+    // The same frame of the same layer. The requested region is compared
+    // separately: a copy serves every request that it contains.
     bool operator==(const FrameKey& rhs) const {
-        auto equal = [](PF_Rect a, PF_Rect b) {
-            return a.left==b.left && a.right==b.right && a.top==b.top && a.bottom==b.bottom;
-        };
         return instance == rhs.instance && layer == rhs.layer && time == rhs.time &&
             step == rhs.step && depth == rhs.depth && scale == rhs.scale &&
             width == rhs.width && height == rhs.height && dx == rhs.dx && dy == rhs.dy &&
-            par == rhs.par && equal(request,rhs.request) && equal(result,rhs.result);
+            par == rhs.par;
+    }
+    bool covers(const FrameKey& rhs) const {
+        return result.left <= rhs.result.left && result.top <= rhs.result.top &&
+            result.right >= rhs.result.right && result.bottom >= rhs.result.bottom;
     }
 };
 
 class FrameCache {
-    static constexpr int capacity = 4;
-    static constexpr size_t limit = 128u*1024*1024;
+    static constexpr int capacity = 32;
+    size_t limit = 128u*1024*1024;
     struct Entry {
         FrameKey key{};
         PF_State stamp{};
@@ -38,8 +41,10 @@ class FrameCache {
     FrameKey recent[16]{};
     size_t cursor = 0, size = 0;
     std::uint64_t clock = 0;
+    std::vector<void*> retired;
 
 public:
+    void resize(size_t bytes) { limit = bytes; }
     // Positive tickets are readers, negative tickets are pending writers.
     int find(PF_InData* in, AEGP_SuiteHandler& suites, const FrameKey& key,
              const PF_State& stamp, Image& image, bool& admit) {
@@ -51,6 +56,7 @@ public:
                 auto& e = entries[i];
                 if ((!e.ready && !e.writing) || !(e.key == key)) continue;
                 if (e.writing) return 0; // No waiting on another render.
+                if (!e.key.covers(key)) { admit = true; return 0; } // Replace with the larger region.
                 ++e.readers;
                 e.age = ++clock;
                 ticket = i+1;
@@ -84,11 +90,31 @@ public:
             std::lock_guard<std::mutex> lock(guard);
             for (int i=0; i<capacity; ++i) {
                 auto& e = entries[i];
-                if ((e.ready || e.writing) && e.key == key) return 0;
-                if (e.readers || e.writing || size-e.bytes+bytes > limit) continue;
-                if (slot<0 || e.age < entries[slot].age) slot = i;
+                if ((e.ready || e.writing) && e.key == key) {
+                    // One copy per frame. Keep a busy or sufficient one.
+                    if (e.writing || e.readers || e.key.covers(key) ||
+                        size-e.bytes+bytes > limit) return 0;
+                    slot = i;
+                    break;
+                }
             }
-            if (slot<0) return 0;
+            // Evict the least recently used idle copies until this one fits.
+            while (slot<0) {
+                int oldest = -1;
+                for (int i=0; i<capacity; ++i) {
+                    auto& e = entries[i];
+                    if (e.readers || e.writing) continue;
+                    if (!e.data) { if (size+bytes <= limit) { slot = i; break; } continue; }
+                    if (oldest<0 || e.age < entries[oldest].age) oldest = i;
+                }
+                if (slot>=0) break;
+                if (oldest<0) return 0;
+                auto& e = entries[oldest];
+                if (size-e.bytes+bytes <= limit) { slot = oldest; break; }
+                retired.push_back(e.data);
+                size -= e.bytes;
+                e = Entry{};
+            }
             auto& e = entries[slot];
             size = size-e.bytes+bytes;
             e.bytes = bytes;
@@ -101,6 +127,7 @@ public:
             gpu->FreeDeviceMemory(in->effect_ref,index,e.data);
             e.data = nullptr;
         }
+        sweep(in,gpu,index);
         if (gpu->AllocateDeviceMemory(in->effect_ref,index,bytes,&e.data) || !e.data) {
             std::lock_guard<std::mutex> lock(guard);
             size -= e.bytes;
@@ -136,8 +163,19 @@ public:
             e.ready = success;
         }
     }
+    // Evicted buffers are returned to the host outside the lock.
+    template<class Suite>
+    void sweep(PF_InData* in, const Suite& gpu, A_u_long index) {
+        std::vector<void*> old;
+        {
+            std::lock_guard<std::mutex> lock(guard);
+            old.swap(retired);
+        }
+        for (void* data : old) gpu->FreeDeviceMemory(in->effect_ref,index,data);
+    }
     template<class Suite>
     void clear(PF_InData* in, const Suite& gpu, A_u_long index) {
+        sweep(in,gpu,index);
         for (auto& e : entries) if (e.data) gpu->FreeDeviceMemory(in->effect_ref,index,e.data);
     }
 };

@@ -381,7 +381,7 @@ struct Draw {
 namespace ktcuda {
 	struct Prepared {
 		Op op;
-		size_t drawIndex;
+		size_t drawIndex, step, last; // step: position in GPU order; last: final step of its source
 		int slot;
 		bool flush;
 	};
@@ -967,7 +967,12 @@ static PF_Err PreRender(PF_InData* in_data, PF_OutData*, PF_PreRenderExtra* extr
 #ifdef KTRIGGER_CUDA
 	// Decline unsupported requests here, while AE can still supply CPU worlds.
 	extra->output->flags &= ~PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
-	try {
+	Samples choice(in_data);
+	const bool wantGpu = choice.menu(KT_RENDERER, in_data->current_time) == 2;
+	if (choice.err) return choice.err;
+	if (!wantGpu) {
+		plan->status.reason = "CPU selected";
+	} else try {
 		if (ktcuda::prepare(in_data, extra, *plan))
 			extra->output->flags |= PF_RenderOutputFlag_GPU_RENDER_POSSIBLE;
 	} catch (const std::bad_alloc&) {
