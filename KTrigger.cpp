@@ -20,6 +20,7 @@
 /*******************************************************************/
 
 #include "KTrigger.h"
+#include "V3/Log.h"
 #include <Smart_Utils.h>
 #include "SPBasic.h"
 #include <cstdio>
@@ -64,7 +65,9 @@ GlobalSetup (
 {
 	AEGP_SuiteHandler	suites(in_data->pica_basicP);
 
+	KT_LOG("GlobalSetup: enter");
 	suites.AppSuite6()->PF_AppGetLanguage(lang_tagZ);
+	KT_LOG("GlobalSetup: language='%s'", lang_tagZ);
 
 	out_data->my_version = PF_VERSION(	PLUGIN_MAJOR_VERSION, 
 										PLUGIN_MINOR_VERSION,
@@ -83,6 +86,7 @@ GlobalSetup (
 #ifdef KTRIGGER_CUDA
 	out_data->out_flags2 |= PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
 #endif
+	KT_LOG("GlobalSetup: done flags=0x%lx flags2=0x%lx", (unsigned long)out_data->out_flags, (unsigned long)out_data->out_flags2);
 	return PF_Err_NONE;
 }
 
@@ -96,6 +100,7 @@ ParamsSetup (
 	PF_Err		err		= PF_Err_NONE;
 	PF_ParamDef	def;	
 
+	KT_LOG("ParamsSetup: begin num_params=%ld", (long)out_data->num_params);
 	AEFX_CLR_STRUCT(def);
 
 	PF_ADD_FLOAT_SLIDERX(	STR(StrID_Gain_Param_Name), 
@@ -320,8 +325,10 @@ ParamsSetup (
 		0,
 		RANDOM_DISK_ID);
 
+	KT_LOG("ParamsSetup: base params done err=%d", (int)err);
 	ERR(AddControls(in_data));
 	out_data->num_params = SKELETON_NUM_PARAMS;
+	KT_LOG("ParamsSetup: done err=%d num_params=%d", (int)err, (int)SKELETON_NUM_PARAMS);
 
 	return err;
 }
@@ -1098,6 +1105,7 @@ EffectMain(
 	void			*extra)
 {
 	PF_Err		err = PF_Err_NONE;
+	KT_LOG("EffectMain: cmd=%d", (int)cmd);
 	
 	try {
 		switch (cmd) {
@@ -1198,6 +1206,12 @@ EffectMain(
 	}
 	catch(PF_Err &thrown_err){
 		err = thrown_err;
+		KT_LOG("EffectMain: caught PF_Err %d", (int)err);
+	}
+	if (err || cmd == PF_Cmd_GLOBAL_SETUP || cmd == PF_Cmd_PARAMS_SETUP ||
+		cmd == PF_Cmd_SEQUENCE_SETUP || cmd == PF_Cmd_SEQUENCE_RESETUP ||
+		cmd == PF_Cmd_UPDATE_PARAMS_UI || cmd == PF_Cmd_USER_CHANGED_PARAM) {
+		KT_LOG("EffectMain: cmd=%d -> err=%d", (int)cmd, (int)err);
 	}
 	return err;
 }

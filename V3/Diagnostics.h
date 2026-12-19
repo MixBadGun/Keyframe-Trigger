@@ -1,5 +1,8 @@
 #pragma once
+#include "Log.h"
+
 static PF_Err ReleaseSequence(PF_InData* in_data, PF_OutData* out) {
+    KT_LOG("ReleaseSequence: enter has_handle=%d", in_data->sequence_data != nullptr);
     if (in_data->sequence_data) {
         auto id = SequenceId(in_data);
         if (id && !(in_data->in_flags & PF_InFlag_PROJECT_IS_RENDER_ONLY)) kt::retire(id);
@@ -13,6 +16,7 @@ static PF_Err ReleaseSequence(PF_InData* in_data, PF_OutData* out) {
 // completed snapshot, never a parameter update or a modal dialog.
 static PF_Err SyncControls(PF_InData* in, PF_ParamDef* params[]) {
     if (!params) return PF_Err_NONE;
+    KT_LOG("SyncControls: enter");
     AEGP_SuiteHandler suites(in->pica_basicP);
     if (params[KT_ENABLE] && params[KT_LAYOUT] && params[KT_POOL] && params[KT_PLAY]) {
         const bool enabled = params[KT_ENABLE]->u.bd.value != 0;
@@ -33,7 +37,7 @@ static PF_Err SyncControls(PF_InData* in, PF_ParamDef* params[]) {
             if (active) def.ui_flags &= ~PF_PUI_DISABLED;
             else def.ui_flags |= PF_PUI_DISABLED;
             PF_Err err = suites.ParamUtilsSuite3()->PF_UpdateParamUI(in->effect_ref,id,&def);
-            if (err) return err;
+            if (err) { KT_LOG("SyncControls: UpdateParamUI id=%d err=%d", id, (int)err); return err; }
         }
     }
     return PF_Err_NONE;
