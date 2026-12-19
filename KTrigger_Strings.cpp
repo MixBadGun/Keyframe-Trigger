@@ -10,6 +10,10 @@
 #include <string>
 #include <unordered_map>
 
+#ifdef AE_OS_MAC
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 typedef struct {
 	A_u_long	index;
 	A_char		str[380];
@@ -41,7 +45,44 @@ char* KT_AppString(const char* utf8Z, char* dstZ, size_t dstSize)
 	}
 #endif
 
-	// macOS passes UTF-8 through unchanged; Windows falls back if conversion fails.
+#ifdef AE_OS_MAC
+	// AE on macOS converts plug-in strings through the legacy encoding rather
+	// than UTF-8. Convert into the system encoding, or the language's legacy
+	// encoding when the system encoding cannot represent the text.
+	{
+		CFStringRef text = CFStringCreateWithCString(kCFAllocatorDefault, utf8Z, kCFStringEncodingUTF8);
+		if (text) {
+			const char* lang = KT_CurrentLanguage();
+			CFStringEncoding candidates[2] = { CFStringGetSystemEncoding(), kCFStringEncodingInvalidId };
+			if (lang && !std::strncmp(lang, "zh_CN", 5)) candidates[0] = kCFStringEncodingGB_18030_2000;
+			else if (lang && !std::strncmp(lang, "zh_TW", 5)) candidates[0] = kCFStringEncodingBig5;
+			else if (lang && !std::strncmp(lang, "ja_JP", 5)) candidates[0] = kCFStringEncodingShiftJIS;
+			else if (lang && !std::strncmp(lang, "ko_KR", 5)) candidates[0] = kCFStringEncodingEUC_KR;
+			const CFIndex length = CFStringGetLength(text);
+			const CFRange all = CFRangeMake(0, length);
+			for (int i = 0; i < 2; ++i) {
+				const CFStringEncoding encoding = candidates[i];
+				if (encoding == kCFStringEncodingInvalidId || encoding == kCFStringEncodingUTF8) continue;
+				UInt8 buffer[1024];
+				CFIndex used = 0;
+				const CFIndex converted = CFStringGetBytes(text, all, encoding, 0, false, buffer, sizeof(buffer), &used);
+				if (converted != length || used <= 0 || static_cast<size_t>(used) >= dstSize) continue;
+				std::memcpy(dstZ, buffer, static_cast<size_t>(used));
+				dstZ[used] = '\0';
+				static bool logged = false;
+				if (!logged) {
+					logged = true;
+					KT_LOG("KT_AppString: mac encoding=0x%X bytes=%ld", (unsigned)encoding, (long)used);
+				}
+				CFRelease(text);
+				return dstZ;
+			}
+			CFRelease(text);
+		}
+	}
+#endif
+
+	// Fallback: pass UTF-8 unchanged (used on Windows when conversion fails).
 	const size_t len = std::strlen(utf8Z);
 	const size_t copy = len < dstSize - 1 ? len : dstSize - 1;
 	std::memcpy(dstZ, utf8Z, copy);

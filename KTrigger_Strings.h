@@ -61,6 +61,8 @@ typedef enum {
 
 char	*GetStringPtr(int strNum, A_char* lang_tagZ);
 
+const char *KT_CurrentLanguage();
+
 // Windows AE reads 8-bit plug-in strings (param names, popup items, topics) in
 // the system ANSI code page while our sources are UTF-8, so convert into a
 // caller-owned buffer that stays alive for as long as AE keeps the string.

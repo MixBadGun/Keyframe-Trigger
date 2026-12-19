@@ -34,6 +34,8 @@
 
 static A_char lang_tagZ[PF_APP_LANG_TAG_SIZE];
 
+const char *KT_CurrentLanguage() { return lang_tagZ; }
+
 #include "V3/Controls.h"
 #include "V3/Sequence.h"
 
