@@ -4,6 +4,7 @@
 */
 
 #include "KTrigger_Strings.h"
+#include "V3/Log.h"
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -305,6 +306,9 @@ static void EnsureAppEncoding()
 char	*GetStringPtr(int strNum, A_char* lang_tagZ = nullptr)
 {
 	EnsureAppEncoding();
+#if defined(KTRIGGER_TRACE_LOG) && !defined(_WIN32)
+	if (KTAsciiMode()) return en_strs[strNum].str;
+#endif
 	if (lang_tagZ) {
 		auto it = langMap.find(lang_tagZ);
 		if (it != langMap.end()) {

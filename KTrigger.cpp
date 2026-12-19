@@ -101,6 +101,12 @@ ParamsSetup (
 	PF_ParamDef	def;	
 
 	KT_LOG("ParamsSetup: begin out_num_params=%ld in_num_params=%ld", (long)out_data->num_params, (long)in_data->num_params);
+	{
+		const char* gainName = STR(StrID_Gain_Param_Name);
+		const unsigned char* b = reinterpret_cast<const unsigned char*>(gainName);
+		KT_LOG("ParamsSetup: gain_name len=%zu hex=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
+			std::strlen(gainName), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
+	}
 	AEFX_CLR_STRUCT(def);
 
 	KT_LOG("ParamsSetup: add at line %d", __LINE__);

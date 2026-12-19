@@ -5,6 +5,9 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 static void KTLog(const char* format, ...) {
 #if defined(_WIN32)
@@ -26,6 +29,10 @@ static void KTLog(const char* format, ...) {
     std::fclose(file);
 }
 #define KT_LOG(...) KTLog(__VA_ARGS__)
+#if !defined(_WIN32)
+// Creating /tmp/KTrigger.ascii switches Debug builds to ASCII-only labels.
+static bool KTAsciiMode() { return ::access("/tmp/KTrigger.ascii", F_OK) == 0; }
+#endif
 #else
 #define KT_LOG(...) ((void)0)
 #endif

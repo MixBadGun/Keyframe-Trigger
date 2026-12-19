@@ -8,6 +8,9 @@ struct KTText { const char* en; const char* zh; const char* ja; const char* ko; 
 static char* label(KTText& t) {
     if (!t.converted) {
         const char* src = t.en;
+#if defined(KTRIGGER_TRACE_LOG) && !defined(_WIN32)
+        if (!KTAsciiMode())
+#endif
         if (!std::strcmp(lang_tagZ, "zh_CN")) src = t.zh;
         else if (!std::strcmp(lang_tagZ, "ja_JP")) src = t.ja;
         else if (!std::strcmp(lang_tagZ, "ko_KR")) src = t.ko;
