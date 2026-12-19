@@ -51,3 +51,5 @@ dist/
 *.tlog
 *.sarif
 *.log
+DerivedData/
+*.xcarchive

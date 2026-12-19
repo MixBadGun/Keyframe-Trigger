@@ -252,7 +252,9 @@ int Host::checkout(int id, int t, PF_ParamDef* p) {
     case KT_ENABLE: p->u.bd.value = extended; break;
     case KT_LAYOUT: case KT_PLAY: case KT_POOL:
         p->u.pd.value = settings.count(id) ? int(settings.at(id)) : 1; break;
+#ifdef KTRIGGER_CUDA
     case KT_RENDERER: p->u.pd.value = settings.count(id) ? int(settings.at(id)) : 2; break;
+#endif
     case KT_MASK: p->u.path_d.path_id = unsigned(settings[id]); break;
     case KT_LAYER_3: case KT_LAYER_4: case KT_LAYER_5: case KT_LAYER_6:
     case SECOND_LAYER_DISK:

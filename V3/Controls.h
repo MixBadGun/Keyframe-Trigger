@@ -82,11 +82,13 @@ static PF_Err AddControls(PF_InData* in_data) {
     if (err) return err;
     END_GROUP(KT_LAYOUT_END);
 
+#ifdef KTRIGGER_CUDA
     // One package carries both renderers. The choice is per effect instance and
     // is saved with the project; CPU stays the default for existing projects.
     PF_ADD_POPUPX(TXT("Renderer","渲染方式","レンダラー選択","렌더 방식"),2,1,
         TXT("CPU|GPU (CUDA)","CPU|GPU (CUDA)","CPU|GPU (CUDA)","CPU|GPU (CUDA)"),
         PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY,KT_RENDERER);
+#endif
 #ifdef KTRIGGER_DIAGNOSTICS
     PF_ADD_TOPICX(TXT("Render diagnostics","渲染诊断","描画診断","렌더 진단"), fold, KT_STATUS_GROUP);
     PF_ADD_BUTTON("-",TXT("Renderer","渲染器","レンダラー","렌더러"),PF_PUI_DISABLED,button,KT_ROUTE);

@@ -57,6 +57,26 @@ msbuild Win\KTrigger.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:
 
 The Windows x64 build is a single plug-in with both renderers; pick CPU (default) or GPU (CUDA) per effect instance with the Renderer popup at the bottom of the effect controls. No CUDA Toolkit is needed to build. With high-quality, full-channel progressive CUDA float worlds, 8/16/32-bpc requests can use Foreground Over, Background Over, Add, Multiply, Screen, Overlay, Hard Light, Darken, Lighten, Exclusion and Subtract. Other transfers, and any request the GPU path declines, render on the CPU.
 
+## macOS 打包 Release
+
+在 macOS 上把仓库放到 AE SDK 的 `Examples/Effect/Keyframe-Trigger`（或相同深度，使 `Mac/../../../Headers` 指向 SDK 的 `Examples/Headers`），并安装 Xcode。工程包含 Debug 和 Release 配置，版本号为 3.0.0；Release 不包含渲染诊断控件。Mac 版只走 CPU，因此不显示「渲染方式」下拉框。
+
+命令行打包（arm64 + x86_64 通用二进制）：
+
+```bash
+xcodebuild -project Mac/KTrigger.xcodeproj -scheme KTrigger -configuration Release \
+  -derivedDataPath /tmp/ktrigger-build \
+  CONFIGURATION_BUILD_DIR="$PWD/dist" \
+  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+  build
+lipo -info dist/KTrigger.plugin/Contents/MacOS/KTrigger
+ditto -c -k --keepParent dist/KTrigger.plugin dist/KeyframeTrigger-3.0.0-mac.zip
+```
+
+也可以打开 `Mac/KTrigger.xcodeproj`，选择 KTrigger scheme 和 Release 配置后执行 **Product → Build**。把 `KTrigger.plugin` 复制到 `/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/`（或当前 AE 的 Plug-ins 目录）并重启 AE。
+
+Release 默认使用本机 ad-hoc 签名（`CODE_SIGN_IDENTITY = "-"`），本地测试足够；如需公开分发并通过 Gatekeeper，请在 Signing 中改用 Developer ID Application 并公证 zip。渲染诊断面板仅在 Debug 构建中可见。
+
 ## Windows x64 在线编译 / GitHub Actions
 
 推送到 `Better-Keyframe-Trigger` 时，[Windows x64](https://github.com/MixBadGun/Keyframe-Trigger/actions/workflows/windows.yml) 会运行 MSVC 模拟宿主测试并编译现有 PiPL 资源。没有 SDK 时，插件构建任务显示 **Skipped**，不生成插件。
