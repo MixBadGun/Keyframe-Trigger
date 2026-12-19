@@ -20,7 +20,6 @@
 /*******************************************************************/
 
 #include "KTrigger.h"
-#include "V3/Log.h"
 #include <Smart_Utils.h>
 #include "SPBasic.h"
 #include <cstdio>
@@ -67,9 +66,7 @@ GlobalSetup (
 {
 	AEGP_SuiteHandler	suites(in_data->pica_basicP);
 
-	KT_LOG("GlobalSetup: enter");
 	suites.AppSuite6()->PF_AppGetLanguage(lang_tagZ);
-	KT_LOG("GlobalSetup: language='%s'", lang_tagZ);
 
 	out_data->my_version = PF_VERSION(	PLUGIN_MAJOR_VERSION, 
 										PLUGIN_MINOR_VERSION,
@@ -88,7 +85,6 @@ GlobalSetup (
 #ifdef KTRIGGER_CUDA
 	out_data->out_flags2 |= PF_OutFlag2_SUPPORTS_GPU_RENDER_F32;
 #endif
-	KT_LOG("GlobalSetup: done flags=0x%lx flags2=0x%lx", (unsigned long)out_data->out_flags, (unsigned long)out_data->out_flags2);
 	return PF_Err_NONE;
 }
 
@@ -102,16 +98,8 @@ ParamsSetup (
 	PF_Err		err		= PF_Err_NONE;
 	PF_ParamDef	def;	
 
-	KT_LOG("ParamsSetup: begin out_num_params=%ld in_num_params=%ld", (long)out_data->num_params, (long)in_data->num_params);
-	{
-		const char* gainName = STR(StrID_Gain_Param_Name);
-		const unsigned char* b = reinterpret_cast<const unsigned char*>(gainName);
-		KT_LOG("ParamsSetup: gain_name len=%zu hex=%02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X",
-			std::strlen(gainName), b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11]);
-	}
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(	STR(StrID_Gain_Param_Name), 
 							SKELETON_GAIN_MIN,
 							SKELETON_GAIN_MAX,
@@ -126,7 +114,6 @@ ParamsSetup (
 	AEFX_CLR_STRUCT(def);
 
 	// 新增的数量
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Count_Param_Name),
 		0,
 		10000,
@@ -140,7 +127,6 @@ ParamsSetup (
 	AEFX_CLR_STRUCT(def);
 
 	// 同时可存在的最大数量
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Max_Count_Param_Name),
 		0,
 		1000000000,
@@ -153,7 +139,6 @@ ParamsSetup (
 		MAX_COUNT_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Start_Time_Param_Name),
 		0,
 		1000000,
@@ -167,7 +152,6 @@ ParamsSetup (
 
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Playrate_Param_Name),
 		-100,
 		100,
@@ -181,7 +165,6 @@ ParamsSetup (
 
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_CHECKBOXX(STR(StrID_Is_Control_Param_Name),
 		false,
 		0,
@@ -189,14 +172,12 @@ ParamsSetup (
 
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_CHECKBOXX(STR(StrID_Is_Frozen_Name),
 		false,
 		0,
 		IS_FROZEN_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_POINT(STR(StrID_Anchor_Param_Name),
 		50,
 		50,
@@ -205,7 +186,6 @@ ParamsSetup (
 	);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Scale_Size_Name),
 		0,
 		1000,
@@ -218,7 +198,6 @@ ParamsSetup (
 		SCALE_SIZE_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_CHECKBOXX(STR(StrID_Is_Flip_Param_Name),
 		false,
 		0,
@@ -226,7 +205,6 @@ ParamsSetup (
 
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Offset_Count_Param_Name),
 		0,
 		10000,
@@ -238,31 +216,25 @@ ParamsSetup (
 		0,
 		OFFSET_COUNT_DISK_ID);
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_TOPIC(STR(StrID_Return_Group_Name), RETURN_GROUP_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_CHECKBOXX(STR(StrID_Return_Param_Name),
 		false,
 		0,
 		RETURN_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_CHECKBOXX(STR(StrID_Return2_Param_Name),
 		false,
 		0,
 		RETURN2_DISK_ID);
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: end topic at line %d", __LINE__);
 	PF_END_TOPIC(RETURN_GROUP_END_DISK_ID);
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_TOPIC(STR(StrID_Offset_Group_Name), OFFSET_GROUP_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_POINT(STR(StrID_Offset_Param_Name),
 		0,
 		0,
@@ -271,20 +243,16 @@ ParamsSetup (
 	);
 
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: end topic at line %d", __LINE__);
 	PF_END_TOPIC(OFFSET_GROUP_END_ID);
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_TOPIC(STR(StrID_Rotate_Group_Name), ROTATE_GROUP_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_ANGLE(STR(StrID_Rotate_Param_Name),
 		0,
 		ROTATE_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Rotate_Scale_Param_Name),
 		0,
 		1000,
@@ -296,16 +264,13 @@ ParamsSetup (
 		0,
 		ROTATE_SCALE_DISK_ID);
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: end topic at line %d", __LINE__);
 	PF_END_TOPIC(ROTATE_GROUP_END_ID);
 
 	// 累计单个缩放
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_TOPIC(STR(StrID_Single_Scale_Group_Name), SINGLE_SCALE_GROUP_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Single_Scale_Param_Name),
 		0,
 		1000,
@@ -317,12 +282,10 @@ ParamsSetup (
 		0,
 		SINGLE_SCALE_DISK_ID);
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: end topic at line %d", __LINE__);
 	PF_END_TOPIC(SINGLE_SCALE_GROUP_END_ID);
 
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Max_Dur_Name),
 		0,
 		100000,
@@ -336,7 +299,6 @@ ParamsSetup (
 
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_POPUP(STR(StrID_Xfer_Mode_Name),
 	21,
 	1,
@@ -344,13 +306,11 @@ ParamsSetup (
 	XFER_MODE_DISK_ID);
 
 	AEFX_CLR_STRUCT(def);
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_LAYER(STR(StrID_Second_Layer_Name),
 		PF_LayerDefault_NONE,
 		SECOND_LAYER_DISK_ID);
 	AEFX_CLR_STRUCT(def);
 
-	KT_LOG("ParamsSetup: add at line %d", __LINE__);
 	PF_ADD_FLOAT_SLIDERX(STR(StrID_Random_Name),
 		0,
 		100,
@@ -362,10 +322,8 @@ ParamsSetup (
 		0,
 		RANDOM_DISK_ID);
 
-	KT_LOG("ParamsSetup: base params done err=%d", (int)err);
 	ERR(AddControls(in_data));
 	out_data->num_params = SKELETON_NUM_PARAMS;
-	KT_LOG("ParamsSetup: done err=%d num_params=%d", (int)err, (int)SKELETON_NUM_PARAMS);
 
 	return err;
 }
@@ -1142,7 +1100,6 @@ EffectMain(
 	void			*extra)
 {
 	PF_Err		err = PF_Err_NONE;
-	KT_LOG("EffectMain: cmd=%d", (int)cmd);
 	
 	try {
 		switch (cmd) {
@@ -1243,12 +1200,6 @@ EffectMain(
 	}
 	catch(PF_Err &thrown_err){
 		err = thrown_err;
-		KT_LOG("EffectMain: caught PF_Err %d", (int)err);
-	}
-	if (err || cmd == PF_Cmd_GLOBAL_SETUP || cmd == PF_Cmd_PARAMS_SETUP ||
-		cmd == PF_Cmd_SEQUENCE_SETUP || cmd == PF_Cmd_SEQUENCE_RESETUP ||
-		cmd == PF_Cmd_UPDATE_PARAMS_UI || cmd == PF_Cmd_USER_CHANGED_PARAM) {
-		KT_LOG("EffectMain: cmd=%d -> err=%d", (int)cmd, (int)err);
 	}
 	return err;
 }

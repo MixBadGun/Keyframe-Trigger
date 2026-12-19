@@ -4,7 +4,6 @@
 */
 
 #include "KTrigger_Strings.h"
-#include "V3/Log.h"
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -69,11 +68,6 @@ char* KT_AppString(const char* utf8Z, char* dstZ, size_t dstSize)
 				if (converted != length || used <= 0 || static_cast<size_t>(used) >= dstSize) continue;
 				std::memcpy(dstZ, buffer, static_cast<size_t>(used));
 				dstZ[used] = '\0';
-				static bool logged = false;
-				if (!logged) {
-					logged = true;
-					KT_LOG("KT_AppString: mac encoding=0x%X bytes=%ld", (unsigned)encoding, (long)used);
-				}
 				CFRelease(text);
 				return dstZ;
 			}
@@ -347,9 +341,6 @@ static void EnsureAppEncoding()
 char	*GetStringPtr(int strNum, A_char* lang_tagZ = nullptr)
 {
 	EnsureAppEncoding();
-#if defined(KTRIGGER_TRACE_LOG) && !defined(_WIN32)
-	if (KTAsciiMode()) return en_strs[strNum].str;
-#endif
 	if (lang_tagZ) {
 		auto it = langMap.find(lang_tagZ);
 		if (it != langMap.end()) {

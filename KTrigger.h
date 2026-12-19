@@ -68,13 +68,6 @@ typedef short int			int16;
 #define KTRIGGER_DIAGNOSTICS 1
 #endif
 
-// Writes initialization steps to KTrigger.log in Debug builds.
-#if defined(_DEBUG) || defined(DEBUG)
-#ifndef KTRIGGER_TRACE_LOG
-#define KTRIGGER_TRACE_LOG 1
-#endif
-#endif
-
 /* Versioning information */
 
 #define	PLUGIN_MAJOR_VERSION	3
