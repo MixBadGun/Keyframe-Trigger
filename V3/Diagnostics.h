@@ -11,19 +11,8 @@ static PF_Err ReleaseSequence(PF_InData* in_data, PF_OutData* out) {
 
 // UI changes only on the UI thread. Parallel render callbacks publish a
 // completed snapshot, never a parameter update or a modal dialog.
-static PF_Err Readouts(PF_InData* in, PF_ParamDef* params[]) {
+static PF_Err SyncControls(PF_InData* in, PF_ParamDef* params[]) {
     if (!params) return PF_Err_NONE;
-    kt::Status s;
-    auto run = kt::runtime(SequenceId(in));
-    if (run) {
-        std::lock_guard<std::mutex> guard(run->lock);
-        s = run->last;
-    }
-    char lines[4][32]{};
-    std::snprintf(lines[0],32,"%s @%ld",s.backend,long(s.time));
-    std::snprintf(lines[1],32,"%s",s.reason);
-    std::snprintf(lines[2],32,"%lld / %zu",static_cast<long long>(s.active),s.sources);
-    std::snprintf(lines[3],32,"%zu / %zu",s.indexHits,s.gpuHits);
     AEGP_SuiteHandler suites(in->pica_basicP);
     if (params[KT_ENABLE] && params[KT_LAYOUT] && params[KT_POOL] && params[KT_PLAY]) {
         const bool enabled = params[KT_ENABLE]->u.bd.value != 0;
@@ -47,6 +36,24 @@ static PF_Err Readouts(PF_InData* in, PF_ParamDef* params[]) {
             if (err) return err;
         }
     }
+    return PF_Err_NONE;
+}
+
+#ifdef KTRIGGER_DIAGNOSTICS
+static PF_Err Readouts(PF_InData* in, PF_ParamDef* params[]) {
+    if (!params) return PF_Err_NONE;
+    kt::Status s;
+    auto run = kt::runtime(SequenceId(in));
+    if (run) {
+        std::lock_guard<std::mutex> guard(run->lock);
+        s = run->last;
+    }
+    char lines[4][32]{};
+    std::snprintf(lines[0],32,"%s @%ld",s.backend,long(s.time));
+    std::snprintf(lines[1],32,"%s",s.reason);
+    std::snprintf(lines[2],32,"%lld / %zu",static_cast<long long>(s.active),s.sources);
+    std::snprintf(lines[3],32,"%zu / %zu",s.indexHits,s.gpuHits);
+    AEGP_SuiteHandler suites(in->pica_basicP);
     for (int i=0; i<4; ++i) {
         if (!params[KT_ROUTE+i]) continue;
         PF_ParamDef d = *params[KT_ROUTE+i];
@@ -55,5 +62,6 @@ static PF_Err Readouts(PF_InData* in, PF_ParamDef* params[]) {
         PF_Err err = suites.ParamUtilsSuite3()->PF_UpdateParamUI(in->effect_ref, KT_ROUTE+i, &d);
         if (err) return err;
     }
-    return PF_Err_NONE;
+    return SyncControls(in, params);
 }
+#endif

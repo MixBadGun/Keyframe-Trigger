@@ -63,12 +63,17 @@ typedef short int			int16;
 
 #define PLUGIN_ID "Keyframe Trigger"
 
+// The readout panel is a development aid; Release builds omit its controls.
+#if defined(_DEBUG) || defined(DEBUG)
+#define KTRIGGER_DIAGNOSTICS 1
+#endif
+
 /* Versioning information */
 
 #define	PLUGIN_MAJOR_VERSION	3
 #define	PLUGIN_MINOR_VERSION	0
 #define	PLUGIN_BUG_VERSION		0
-#define	PLUGIN_STAGE_VERSION	PF_Stage_BETA
+#define	PLUGIN_STAGE_VERSION	PF_Stage_RELEASE
 #define	PLUGIN_BUILD_VERSION	1
 
 /* RESOURCE_VERSION =
@@ -153,14 +158,16 @@ enum {
 	KT_GROWTH = 62,
 	KT_MASK = 63,
 	KT_LAYOUT_END = 64,
-	KT_STATUS_GROUP = 65,
-	KT_ROUTE = 66,
-	KT_REASON = 67,
-	KT_ACTIVE = 68,
-	KT_REUSE = 69,
-	KT_REFRESH = 70,
-	KT_STATUS_END = 71,
-	KT_RENDERER = 72,	// 1 = CPU, 2 = GPU (CUDA) with automatic CPU fallback
+	KT_RENDERER = 65,	// 1 = CPU, 2 = GPU (CUDA) with automatic CPU fallback
+#ifdef KTRIGGER_DIAGNOSTICS
+	KT_STATUS_GROUP = 66,
+	KT_ROUTE = 67,
+	KT_REASON = 68,
+	KT_ACTIVE = 69,
+	KT_REUSE = 70,
+	KT_REFRESH = 71,
+	KT_STATUS_END = 72,
+#endif
 	SKELETON_NUM_PARAMS
 };
 

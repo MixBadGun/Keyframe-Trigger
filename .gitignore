@@ -38,3 +38,16 @@ x64
 x86
 Win32
 debug
+ipch
+
+# Build and packaging output
+dist/
+*.aex
+*.zip
+*.zxp
+*.pdb
+*.bsc
+*.exp
+*.tlog
+*.sarif
+*.log

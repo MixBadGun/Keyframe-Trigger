@@ -30,7 +30,7 @@ if gpu:
     code += cpp[cpp.rindex("PF_Err\nEffectMain("):]
 with tempfile.TemporaryDirectory() as tmp:
     (Path(tmp) / "source.inc").write_text(code, encoding="utf-8")
-    options = ["/I" + tmp, "/I" + str(repo)]
+    options = ["/I" + tmp, "/I" + str(repo), "/DKTRIGGER_DIAGNOSTICS"]
     if emu:
         # The device path and the kernel source, executed on the CPU.
         options += ["/DKTRIGGER_CUDA", "/DKT_CUDA_EMU", "/DNOMINMAX"]

@@ -46,10 +46,11 @@ About (
 	AEGP_SuiteHandler suites(in_data->pica_basicP);
 	
 	suites.ANSICallbacksSuite1()->sprintf(	out_data->return_msg,
-											"%s v%d.%d beta 1\r%s",
+											"%s v%d.%d.%d\r%s",
 											STR(StrID_Name), 
 											PLUGIN_MAJOR_VERSION,
 											PLUGIN_MINOR_VERSION,
+											PLUGIN_BUG_VERSION,
 											STR(StrID_Description));
 	return PF_Err_NONE;
 }
@@ -1135,11 +1136,19 @@ EffectMain(
 				kt::retire(0);
 				break;
 			case PF_Cmd_UPDATE_PARAMS_UI:
+#ifdef KTRIGGER_DIAGNOSTICS
 				err = Readouts(in_data, params);
+#else
+				err = SyncControls(in_data, params);
+#endif
 				break;
 			case PF_Cmd_USER_CHANGED_PARAM:
 				if (extra && static_cast<PF_UserChangedParamExtra*>(extra)->param_index >= KT_ENABLE) {
+#ifdef KTRIGGER_DIAGNOSTICS
 					err = Readouts(in_data, params);
+#else
+					err = SyncControls(in_data, params);
+#endif
 					out_data->out_flags |= PF_OutFlag_REFRESH_UI;
 				}
 				break;
